@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      run_installed_checks:
+        description: Run installed package smoke checks
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -95,6 +100,7 @@ jobs:
           retention-days: 14
 
       - name: Smoke test installed macOS package
+        if: ${{ inputs.run_installed_checks }}
         shell: bash
         env:
           PACKAGE_VERSION: ${{ inputs.version }}
@@ -200,6 +206,7 @@ jobs:
           retention-days: 14
 
       - name: Smoke test installed Ubuntu package
+        if: ${{ inputs.run_installed_checks }}
         shell: bash
         env:
           PACKAGE_VERSION: ${{ inputs.version }}
