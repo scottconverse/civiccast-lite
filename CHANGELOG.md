@@ -2,6 +2,7 @@
 
 ## v0.1.0.15 candidate
 
+- License first-party CivicCast Lite code and documentation under Apache-2.0, including retained TownLight material; keep third-party terms and notices; previously distributed versions retain their original licenses.
 - Removed four independent contract crates: analytics, contribution, control room, and subscriptions; playout and distribution paths are preserved.
 - Pending: three hosted builds and the Windows/macOS 48-hour three-channel soak.
 

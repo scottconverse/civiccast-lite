@@ -15,6 +15,8 @@ trap 'rm -rf "$stage"' EXIT
 root="$stage/root"
 app="$root/Library/Application Support/CivicCast Lab/app"
 mkdir -p "$app/bin" "$app/media" "$root/Library/LaunchDaemons"
+install -m 0644 "$tools_dir/../../LICENSE" "$app/LICENSE"
+install -m 0644 "$tools_dir/../../THIRD-PARTY-NOTICES.md" "$app/THIRD-PARTY-NOTICES.md"
 pkgutil --expand-full "$runtime" "$stage/upstream"
 for pkg in "$stage/upstream"/*.pkg; do
     case "$(basename "$pkg")" in osx-framework-*) continue;; esac

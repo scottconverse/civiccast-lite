@@ -16,6 +16,9 @@ root="$work/package"
 app="$root/usr/lib/civiccast-lab"
 media="$app/runtime/gstreamer"
 install -d "$root/DEBIAN" "$root/usr/lib/systemd/system" "$media"
+install -d "$root/usr/share/doc/civiccast-lab"
+install -m 0644 "$here/../../LICENSE" "$root/usr/share/doc/civiccast-lab/LICENSE"
+install -m 0644 "$here/../../THIRD-PARTY-NOTICES.md" "$root/usr/share/doc/civiccast-lab/THIRD-PARTY-NOTICES.md"
 tar -xf "$archive" -C "$media" --no-same-owner
 for exe in stationd channel-worker; do install -m 755 "$bin/$exe" "$app/$exe"; done
 export LD_LIBRARY_PATH="$media/lib"
