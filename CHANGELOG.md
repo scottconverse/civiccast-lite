@@ -1,5 +1,10 @@
 # CivicCast Lite changelog
 
+## v0.1.0.15 candidate
+
+- Removed four independent contract crates: analytics, contribution, control room, and subscriptions; playout and distribution paths are preserved.
+- Pending: three hosted builds and the Windows/macOS 48-hour three-channel soak.
+
 ## [v0.1.0.14](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14)
 
 - Manual schedule times and previews use the station profile’s time zone. The console asks for a different time if the entered wall time is skipped or repeated during a daylight-saving transition.

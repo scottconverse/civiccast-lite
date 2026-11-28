@@ -6,7 +6,7 @@ on:
       version:
         description: Package version for macOS and Ubuntu
         required: true
-        default: '0.1.0.14'
+        default: '0.1.0.15'
         type: string
       use_signed_gstreamer:
         description: Use signed GStreamer rebuild
@@ -50,7 +50,7 @@ jobs:
         with:
           name: civiccast-lite-windows-x64
           path: |
-            dist/TownLight-Station-0.1.0.14-x64-setup.exe
+            dist/TownLight-Station-0.1.0.15-x64-setup.exe
             dist/candidate-manifest.json
           if-no-files-found: error
           compression-level: 0

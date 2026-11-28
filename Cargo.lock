@@ -1779,14 +1779,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "station-analytics"
-version = "0.1.0"
-dependencies = [
- "serde",
- "sha2",
-]
-
-[[package]]
 name = "station-api"
 version = "0.1.0"
 dependencies = [
@@ -1886,21 +1878,6 @@ dependencies = [
  "image",
  "serde",
  "sha2",
-]
-
-[[package]]
-name = "station-contribution"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "station-control-room"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2205,14 +2182,6 @@ dependencies = [
  "ureq",
  "windows-sys 0.61.2",
  "zeroize",
-]
-
-[[package]]
-name = "station-subscriptions"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

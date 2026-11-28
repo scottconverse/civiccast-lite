@@ -8,14 +8,11 @@ members = [
     "bins/stationd",
     "crates/station-api",
     "crates/station-alerting",
-    "crates/station-analytics",
     "crates/station-agenda",
     "crates/station-auth",
     "crates/station-cg",
     "crates/station-captions",
     "crates/station-catalog",
-    "crates/station-contribution",
-    "crates/station-control-room",
     "crates/station-domain",
     "crates/station-media-journal",
     "crates/station-media-lifecycle",
@@ -41,7 +38,6 @@ members = [
     "crates/station-schedule",
     "crates/station-schedule-automation",
     "crates/station-source-evidence",
-    "crates/station-subscriptions",
     "crates/station-live",
     "crates/station-feed-normalization",
     "crates/station-feed-fetch",
@@ -80,13 +76,11 @@ httpdate = "=1.0.3"
 image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg"] }
 station-api = { path = "crates/station-api" }
 station-alerting = { path = "crates/station-alerting" }
-station-analytics = { path = "crates/station-analytics" }
 station-agenda = { path = "crates/station-agenda" }
 station-auth = { path = "crates/station-auth" }
 station-cg = { path = "crates/station-cg" }
 station-captions = { path = "crates/station-captions" }
 station-catalog = { path = "crates/station-catalog" }
-station-contribution = { path = "crates/station-contribution" }
 station-domain = { path = "crates/station-domain" }
 station-media-journal = { path = "crates/station-media-journal" }
 station-media-lifecycle = { path = "crates/station-media-lifecycle" }
