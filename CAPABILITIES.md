@@ -1,5 +1,6 @@
 > CivicCast Lite: inherited Rust assessment. See [SEPARATION.md](SEPARATION.md).
 > Original dates and internal identities below are preserved; this is not Townlight recorder status.
+> This ledger records the earlier source tree, while the local Lite v0.1.0.15 candidate removes the analytics, production control room, remote contribution, and subscription contract crates; see [CHANGELOG.md](CHANGELOG.md) for current change history.
 
 # Townlight Station capability ledger
 
