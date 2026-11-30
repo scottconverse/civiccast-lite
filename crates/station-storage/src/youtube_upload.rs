@@ -440,7 +440,7 @@ fn youtube_queue_persists_single_private_job_and_final_intent() {
     std::fs::write(&file, b"ready").unwrap();
     store
         .put_media_asset(&station_schedule::MediaAsset {
-            asset_id: "meeting-1".into(),
+            asset_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             media_path: file.to_str().unwrap().to_owned(),
             duration_ms: 1000,
             readiness: station_schedule::AssetReadiness::Ready,
@@ -460,7 +460,7 @@ fn youtube_queue_persists_single_private_job_and_final_intent() {
         )
         .unwrap();
     let mut prefs = YouTubeUploadPreferences {
-        asset_id: "meeting-1".into(),
+        asset_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         title: "Meeting".into(),
         description: String::new(),
         visibility: "private".into(),
