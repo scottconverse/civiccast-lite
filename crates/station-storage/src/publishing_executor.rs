@@ -910,14 +910,17 @@ where
     )
 }
 
+pub(crate) mod youtube_upload_runtime;
+
 pub fn run_publish_execution_queue_controller(
     database: &Path,
     application_root: &Path,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut backoff = Duration::from_millis(250);
+    let mut youtube_upload = crate::youtube_upload::worker::YoutubeUploadWorker::default();
     while !stop.load(Ordering::Acquire) {
-        match run_publish_execution_queue_iteration(database, application_root) {
+        match run_publish_execution_queue_iteration(database, application_root, &mut youtube_upload) {
             Ok(_) => {
                 resolve_publish_controller_alert(database);
                 backoff = Duration::from_millis(250);
@@ -935,6 +938,7 @@ pub fn run_publish_execution_queue_controller(
 fn run_publish_execution_queue_iteration(
     database: &Path,
     application_root: &Path,
+    youtube_upload: &mut crate::youtube_upload::worker::YoutubeUploadWorker,
 ) -> Result<bool, String> {
     let data_root = database
         .parent()
@@ -960,7 +964,7 @@ fn run_publish_execution_queue_iteration(
         .ok(),
     };
     let mut clock = unix_time_millis;
-    run_publish_controller_iteration_with(
+    let publishing_work = run_publish_controller_iteration_with(
         &store,
         &adapter,
         now,
@@ -974,7 +978,11 @@ fn run_publish_execution_queue_iteration(
             ))
         },
         &mut clock,
-    )
+    )?;
+    if publishing_work {
+        return Ok(true);
+    }
+    youtube_upload.tick(&store, now)
 }
 
 const PUBLISH_CONTROLLER_ALERT_RESOURCE: &str = "publishing-execution-controller";
@@ -2059,7 +2067,7 @@ fn open_nas_directory_no_follow(path: &Path) -> Result<File, String> {
 }
 
 #[cfg(windows)]
-fn open_publish_source_no_follow(path: &Path) -> Result<File, String> {
+pub(crate) fn open_publish_source_no_follow(path: &Path) -> Result<File, String> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
@@ -2079,7 +2087,7 @@ fn open_publish_source_no_follow(path: &Path) -> Result<File, String> {
 }
 
 #[cfg(not(windows))]
-fn open_publish_source_no_follow(path: &Path) -> Result<File, String> {
+pub(crate) fn open_publish_source_no_follow(path: &Path) -> Result<File, String> {
     use rustix::fs::{Mode, OFlags, open};
     let file = File::from(
         open(
@@ -2251,7 +2259,7 @@ fn open_nas_temp(path: &Path) -> Result<File, String> {
         .map_err(|_| "NAS temporary media could not be created".into())
 }
 
-fn hash_publish_handle(file: &mut File) -> Result<(u64, String), String> {
+pub(crate) fn hash_publish_handle(file: &mut File) -> Result<(u64, String), String> {
     hash_publish_handle_until(file, None)
 }
 
@@ -2417,7 +2425,7 @@ fn deterministic_receipt_id(job_id: &str, ordinal: usize, stage: PublishExecutio
     )
 }
 
-fn unix_time_millis() -> Result<i64, String> {
+pub(crate) fn unix_time_millis() -> Result<i64, String> {
     SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before Unix epoch".to_string())?

@@ -49,6 +49,25 @@ Prepare a new preview after editing the draft. **Schedule items** shows current 
 | YouTube | In Studio, select the intended private broadcast. While the Lab channel is sending, play the preview and check picture, motion, and sound. The channel's source selection and YouTube's broadcast visibility are separate controls. |
 | Station website | Open the station's viewer site, choose the channel, and press **Play**. The website plays the station's own HLS feed and works independently of YouTube. |
 
+### Upload a finished meeting to YouTube
+
+Upload controls appear only in builds that include the upload feature.
+
+1. In the media library, select a **ready** meeting recording.
+2. Open **Upload to YouTube**.
+3. Check the **named channel**, **title**, and optional **description**.
+4. Choose **audience**. Visibility defaults to **Private**. Selecting **Public** requires explicit confirmation.
+5. Start the upload. You may close the console. Check progress later on the same asset.
+6. Wait for **processing**, then **ready**. Select **Copy watch link**.
+
+**Watch-link behavior:** Private links work for authorized viewers. Unlisted links work for anyone with the link. Public links are broadly visible.
+
+**Exceptions:** If the connection expired, ask the administrator to reconnect the same channel. If status is **Needs review**, check YouTube Studio before another attempt.
+
+Live outputs use an independent RTMP configuration.
+
+[YouTube resumable uploads](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol) · [Google OAuth 2.0 for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app)
+
 ## Technical users
 
 ### Services, state, and health
@@ -68,6 +87,19 @@ Check the console's local `/health` endpoint for service availability. In the co
 **RTMP or RTMPS.** In **Continuous streaming output**, a Setup Admin selects the channel and enters the full provider ingest URL, including its stream key. Select **Save destination**. Each channel has one continuous streaming destination. Use separate credentials when sending different channels to different YouTube broadcasts. Keep ingest URLs out of issue reports, screenshots, and shell history. **Turn off streaming** disables this branch while leaving cable and portal enabled.
 
 **Independent HLS portal.** Point a static HTTPS web server at the generated viewer directory. The package defaults are `public-portal` under the Windows installation directory, `/Library/WebServer/Documents/civiccast-lab` on macOS, and `/var/www/civiccast-lab` on Ubuntu. Administrators can configure an absolute path through `CIVICCAST_PORTAL_ROOT`. Give the station service write access and the web server read access to that tree. Serve `.m3u8` as `application/vnd.apple.mpegurl` and `.ts` as `video/mp2t`. Revalidate live playlists and `channels.json`, use `index.html` as the default document, and disable directory listing. Keep the console, private state, and credentials outside the web root. [Portal setup](../web/portal/README.md)
+
+### Connect a channel for YouTube uploads
+
+These steps apply to builds with finished-meeting uploads.
+
+1. In Google Cloud, configure a **Desktop OAuth client** and enable **YouTube Data API v3**.
+2. In Lite's **Publishing** screen, enter the **Desktop client ID** and **client secret**. Enter the **exact expected channel ID**.
+3. From a browser running on the station, open Google sign-in. Complete authorization for the intended channel. The on-screen response confirms the channel.
+4. Keep desktop credentials and authorization links private. Do not capture screenshots.
+
+**Expiry note:** Google External Testing grants expire on typical non-basic scopes after 7 days. Reconnect when the grant expires. Live outputs use an independent RTMP configuration.
+
+[Google OAuth 2.0 for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app) · [YouTube Data API v3](https://developers.google.com/youtube/v3) · [OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 ### Back up and recover
 

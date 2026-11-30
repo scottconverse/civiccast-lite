@@ -1,5 +1,6 @@
 pub mod auth;
 mod machine_inventory;
+mod youtube_uploads;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -2188,6 +2189,9 @@ impl Api {
         actor: Option<&OperatorAccount>,
     ) -> ApiResponse {
         match (method, path) {
+            (_, path) if youtube_uploads::is_route(path) => {
+                youtube_uploads::route(self, method, path, body, actor)
+            }
             ("GET", path) if path == "/" || path.starts_with("/?") => {
                 static_response(200, "text/html; charset=utf-8", OPERATOR_HTML)
             }
@@ -15276,6 +15280,9 @@ fn dispatch_parsed_http(
                 Ok(None) => auth_gate_response(api),
                 Err(_) => auth_storage_error_response(),
             }
+        }
+        ("POST", "/api/v1/youtube-uploads/connection/start") => {
+            youtube_uploads::start(api, body, &authority)
         }
         _ => api.handle_authenticated(request.method, request.path, body, &authority.account),
     }

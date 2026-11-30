@@ -1790,6 +1790,7 @@ dependencies = [
 name = "station-api"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "getrandom 0.4.3",
  "gstreamer",
  "hmac",
@@ -1825,6 +1826,7 @@ dependencies = [
  "station-transport-proof",
  "station-update",
  "station-update-coordinator",
+ "url",
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
