@@ -151,6 +151,8 @@ pub use public_catalog_projection::{
 };
 mod publishing_authority;
 mod publishing_executor;
+mod youtube_upload;
+pub use youtube_upload::{YouTubeUploadConnection, YouTubeUploadCredential, YouTubeUploadJobView, YouTubeUploadPreferences, authorize_youtube_upload_connection};
 pub use publishing_authority::{
     PublishTargetAccountHistory, PublishTargetProfileHistory, PublishingAuthorityWriteError,
 };
@@ -1464,6 +1466,7 @@ impl StationStore {
         store.initialize_automation_summary_schema()?;
         store.initialize_publishing_authority_schema()?;
         store.initialize_publishing_executor_schema()?;
+        store.execute(youtube_upload::YOUTUBE_UPLOAD_SCHEMA)?;
         store.initialize_custom_metadata_schema()?;
         store.initialize_schedule_automation_schema()?;
         store.initialize_catalog_authority_schema()?;
