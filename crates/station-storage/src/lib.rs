@@ -14161,6 +14161,19 @@ impl StationStore {
         }
     }
 
+    /// The measurement the worker may use to set playout gain. Only a
+    /// completed, passing loudness gate qualifies: a failed or unchecked gate
+    /// returns `None`, so the worker applies 0 dB instead of a gain derived
+    /// from a rejected or absent measurement.
+    pub fn read_playout_loudness(&self, asset_id: &str) -> Result<Option<i32>, String> {
+        Ok(self
+            .read_asset_loudness(asset_id)?
+            .and_then(|analysis| match analysis.status {
+                LoudnessGateStatus::Ok => analysis.measured_lufs_milli,
+                LoudnessGateStatus::Failed | LoudnessGateStatus::NotChecked => None,
+            }))
+    }
+
     pub fn list_asset_loudness(&self) -> Result<Vec<AssetLoudnessAnalysis>, String> {
         let statement = self.prepare(
             "SELECT asset_id, status, measured_lufs_milli, target_lufs_milli, detail \

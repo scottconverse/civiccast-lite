@@ -76,8 +76,12 @@ impl<'de> Deserialize<'de> for LoudnessTarget {
 pub const MAX_FRAME_BYTES: usize = 65_536;
 // Scheduled-recording capture is a separate, bounded worker capability, so
 // mixed pre-v12 workers fail closed on the control pipe.
+// v13 carries the asset's stored loudness measurement on `LoadAsset`, so the
+// worker can set each output variant's programme gain. The field is required
+// and this is a matched release: a pre-v13 orchestrator or worker fails closed
+// on the control pipe rather than loading an asset at the wrong level.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
-    major: 12,
+    major: 13,
     minor: 0,
 };
 
@@ -526,6 +530,11 @@ pub enum ChannelCommand {
     LoadAsset {
         asset_id: String,
         media_path: String,
+        /// The asset's stored, passing loudness measurement in milli-LUFS.
+        /// `None` covers an absent, failed or unchecked gate; the worker then
+        /// plays the asset at 0 dB rather than guessing a gain. The field is
+        /// required so a pre-v13 orchestrator cannot silently load at 0 dB.
+        measured_lufs_milli: Option<i32>,
     },
     TakeAsset {
         asset_id: String,

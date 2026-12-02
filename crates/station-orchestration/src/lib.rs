@@ -3365,6 +3365,12 @@ impl ChannelController {
         job: &DispatchJob,
     ) -> Result<DispatchStatus, OrchestrationError> {
         if self.loaded_report_id.as_deref() != Some(job.report.report_id.as_str()) {
+            // The worker needs the stored measurement, not a level this side
+            // invents: a failed or absent gate passes as `None` and plays at
+            // 0 dB.
+            let measured_lufs_milli = store
+                .read_playout_loudness(&job.asset.asset_id)
+                .map_err(OrchestrationError::Storage)?;
             let event = self
                 .supervisor
                 .command(
@@ -3372,6 +3378,7 @@ impl ChannelController {
                     ChannelCommand::LoadAsset {
                         asset_id: job.asset.asset_id.clone(),
                         media_path: job.asset.media_path.clone(),
+                        measured_lufs_milli,
                     },
                     self.command_timeout.max(MEDIA_LOAD_TIMEOUT),
                 )
@@ -5287,7 +5294,7 @@ where
                     Ok(controller) => controller,
                     Err(error) => {
                         fail_active_takeover(&store, &channel.channel_id, now, &error)?;
-                        record_channel_failure(&store, &channel.channel_id, now, &error)?;
+                        record_channel_failure(&store, &channel.channel_id, now, &error, None)?;
                         let attempts = restart_attempts
                             .entry(channel.channel_id.clone())
                             .or_default();
@@ -5343,15 +5350,34 @@ where
                         controller.mark_heartbeat(observed_at);
                     }
                 }
-                Err(error) => {
+                Err(mut error) => {
+                    if matches!(&error, OrchestrationError::Worker(SupervisorError::Ipc(_)))
+                        && let Err(SupervisorError::ProcessExit(code)) =
+                            controller.supervisor.ensure_running()
+                    {
+                        error = OrchestrationError::Worker(SupervisorError::ProcessExit(code));
+                    }
                     // Stop uncertain output before any recovery bookkeeping can
-                    // block on the same database that caused the failure.
-                    controller
-                        .supervisor
-                        .force_terminate()
-                        .map_err(OrchestrationError::Worker)?;
+                    // block on the same database that caused the failure. Never
+                    // attribute an exit produced by this teardown to the root error.
+                    let termination_error = controller.supervisor.force_terminate().err();
+                    if let Some(termination_error) = termination_error {
+                        let evidence_result = record_channel_failure(
+                            &store,
+                            channel_id,
+                            dispatch_now,
+                            &error,
+                            Some(&termination_error),
+                        );
+                        if evidence_result.is_err() {
+                            eprintln!(
+                                "station-orchestration: failed to persist channel failure evidence after teardown failure; teardown=force_terminate_failed; persistence=storage"
+                            );
+                        }
+                        return Err(OrchestrationError::Worker(termination_error));
+                    }
                     fail_active_takeover(&store, channel_id, dispatch_now, &error)?;
-                    record_channel_failure(&store, channel_id, dispatch_now, &error)?;
+                    record_channel_failure(&store, channel_id, dispatch_now, &error, None)?;
                     let attempts = restart_attempts.entry(channel_id.clone()).or_default();
                     *attempts = attempts.saturating_add(1);
                     restart_after.insert(
@@ -5541,8 +5567,12 @@ fn record_channel_failure(
     channel_id: &str,
     observed_at_unix_ms: i64,
     error: &OrchestrationError,
+    teardown_error: Option<&SupervisorError>,
 ) -> Result<(), OrchestrationError> {
-    let detail = operator_failure_detail(error);
+    let mut detail = operator_failure_detail(error);
+    if teardown_error.is_some() {
+        detail.push_str(" Teardown also failed; the worker stop could not be confirmed.");
+    }
     let state_started_at_unix_ms = store
         .read_channel_runtime(channel_id)
         .map_err(OrchestrationError::Storage)?
@@ -6842,7 +6872,7 @@ mod tests {
             decode_command_frame(&encode_command_frame(&dispatch).unwrap()).unwrap(),
             dispatch
         );
-        assert_eq!(dispatch.version.major, 12);
+        assert_eq!(dispatch.version.major, 13);
 
         let journal = root
             .join("channel-journals")
@@ -6897,7 +6927,7 @@ mod tests {
         );
         assert_eq!(facts[0].report_id, REPORT_ID);
         assert_eq!(facts[0].asset_sha256, ASSET_ID);
-        assert_eq!(PROTOCOL_VERSION.major, 12);
+        assert_eq!(PROTOCOL_VERSION.major, 13);
 
         super::replay_scheduled_take_journal(&store, &journal, CHANNEL_ID).unwrap();
         assert_eq!(
@@ -7482,6 +7512,67 @@ mod tests {
             label: "Test output".into(),
             required,
         }
+    }
+
+    #[test]
+    fn record_channel_failure_worker_process_exit_timed_out_preserves_root_and_teardown_detail() {
+        const CHANNEL: &str = "6b663964-1202-4e94-8aa1-35a518a7bf8b";
+        let tempdir = tempfile::tempdir().unwrap();
+        let db_path = tempdir.path().join("station.sqlite");
+        let store = StationStore::open(&db_path).unwrap();
+        put_channel(&store, CHANNEL);
+        super::record_channel_failure(
+            &store,
+            CHANNEL,
+            1234,
+            &OrchestrationError::Worker(SupervisorError::ProcessExit(Some(-1_073_741_819))),
+            Some(&SupervisorError::ProcessExitTimedOut),
+        )
+        .unwrap();
+        drop(store);
+        let store = StationStore::open(&db_path).unwrap();
+        let runtime = store.read_channel_runtime(CHANNEL).unwrap().unwrap();
+        assert_eq!(runtime.state, super::ChannelRuntimeState::Error);
+        let runtime_detail = runtime.detail.as_deref().unwrap();
+        assert!(
+            runtime_detail.contains("-1073741819"),
+            "runtime detail missing numeric process-exit code: {runtime_detail}"
+        );
+        assert!(
+            runtime_detail.contains("worker stop could not be confirmed"),
+            "runtime detail missing teardown message: {runtime_detail}"
+        );
+        let alerts = store.list_alert_events().unwrap();
+        let relevant: Vec<_> = alerts
+            .into_iter()
+            .filter(|alert| {
+                alert.resource_ref == CHANNEL
+                    && matches!(
+                        &alert.condition,
+                        super::AlertConditionKind::EncoderDeath | super::AlertConditionKind::OffAir
+                    )
+            })
+            .collect();
+        assert_eq!(
+            relevant.len(),
+            2,
+            "expected root and teardown alerts for channel"
+        );
+        assert!(
+            relevant
+                .iter()
+                .any(|alert| matches!(&alert.condition, super::AlertConditionKind::EncoderDeath))
+                && relevant
+                    .iter()
+                    .any(|alert| matches!(&alert.condition, super::AlertConditionKind::OffAir)),
+            "expected exactly EncoderDeath and OffAir alerts for channel"
+        );
+        assert!(
+            relevant
+                .iter()
+                .all(|alert| alert.detail.as_str() == runtime_detail),
+            "both alert details should equal persisted runtime detail"
+        );
     }
 
     #[test]

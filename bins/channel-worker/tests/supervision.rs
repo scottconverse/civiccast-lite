@@ -136,6 +136,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
             ChannelCommand::LoadAsset {
                 asset_id: asset.asset_id.clone(),
                 media_path: asset.stored_path.to_string_lossy().into_owned(),
+                measured_lufs_milli: None,
             },
             Duration::from_secs(5),
         )
@@ -205,6 +206,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
             ChannelCommand::LoadAsset {
                 asset_id: second_asset.asset_id.clone(),
                 media_path: second_asset.stored_path.to_string_lossy().into_owned(),
+                measured_lufs_milli: None,
             },
             Duration::from_secs(5),
         )
