@@ -3441,12 +3441,40 @@ fn wait_for_file_decode(
 /// were then disposed while live. Locking each element's state before the NULL
 /// transition removes the parent's ability to change it, and the retirement is
 /// only completed after every element confirms NULL.
+///
+/// Before touching the branch, both selectors must report an active pad and
+/// neither active pad may be one of the retiring request pads. Each retiring
+/// input-selector sink pad is then sent a local FlushStart so its inactive
+/// handler can quiesce it before unlink/release; no FlushStop and no shared
+/// egress/live/fallback flush is emitted.
 fn remove_file_program(
     pipeline: &gst::Pipeline,
     video_selector: &gst::Element,
     audio_selector: &gst::Element,
     program: &FileProgram,
 ) -> Result<(), EngineError> {
+    // Normal control does not change the selectors' active pads from another
+    // thread. Require both active pads to be known and require each retiring
+    // pad to differ from the selector's actual active pad before locking or
+    // modifying the old branch. Otherwise a FlushStart would be aimed at a
+    // still-live input.
+    let (Some(active_video), Some(active_audio)) = (
+        video_selector.property::<Option<gst::Pad>>("active-pad"),
+        audio_selector.property::<Option<gst::Pad>>("active-pad"),
+    ) else {
+        return Err(EngineError::ProgramRetirement(
+            "outgoing program retirement requires both selectors to report an active pad"
+                .to_string(),
+        ));
+    };
+    if active_video == program.video_pad || active_audio == program.audio_pad {
+        return Err(EngineError::ProgramRetirement(format!(
+            "outgoing program is still the active selector pad (video active: {}, audio active: {})",
+            active_video.name(),
+            active_audio.name()
+        )));
+    }
+
     let mut lock_failures = Vec::new();
     for element in &program.elements {
         if !element.set_locked_state(true) {
@@ -3463,25 +3491,47 @@ fn remove_file_program(
         )));
     }
 
+    // Send exactly one FlushStart directly to each retiring input-selector sink
+    // pad before the existing unlink. GStreamer's input-selector inactive
+    // handler handles this locally on the sink pad, so shared egress/live/
+    // fallback paths are not flushed and no FlushStop is emitted. A false
+    // return means the pad has not demonstrated quiescence; return here rather
+    // than unlink/release a possibly live pad.
+    let mut flush_failures = Vec::new();
+    for (selector_name, pad) in [("video", &program.video_pad), ("audio", &program.audio_pad)] {
+        if !pad.send_event(gst::event::FlushStart::new()) {
+            flush_failures.push(format!(
+                "{} selector sink pad {}: FlushStart was not accepted",
+                selector_name,
+                pad.name()
+            ));
+        }
+    }
+    if !flush_failures.is_empty() {
+        return Err(EngineError::ProgramRetirement(format!(
+            "outgoing program could not be quiesced with local FlushStart: {}",
+            flush_failures.join("; ")
+        )));
+    }
+
     let _ = program.video_source_pad.unlink(&program.video_pad);
     let _ = program.audio_source_pad.unlink(&program.audio_pad);
-    video_selector.release_request_pad(&program.video_pad);
-    audio_selector.release_request_pad(&program.audio_pad);
 
     let cleanup_started = Instant::now();
     let cleanup_budget = Duration::from_secs(5);
     let mut last_failures = Vec::new();
     let mut reached_null = false;
-    // Two passes absorb a parent state pass that began before the lock took
-    // effect; the second pass is bounded by the same overall budget.
+    // Request NULL downstream-to-upstream while the locks prevent the parent
+    // from re-driving the retiring branch. Two bounded passes absorb a parent
+    // state pass that began before the lock took effect.
     for _pass in 0..2 {
         let mut pass_failures = Vec::new();
-        for element in &program.elements {
+        for element in program.elements.iter().rev() {
             if let Err(error) = element.set_state(gst::State::Null) {
                 pass_failures.push(format!("{}: set NULL failed: {error:?}", element.name()));
             }
         }
-        for element in &program.elements {
+        for element in program.elements.iter().rev() {
             let remaining = cleanup_budget.saturating_sub(cleanup_started.elapsed());
             let timeout_ns = u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX);
             let (result, current, pending) =
@@ -3509,12 +3559,20 @@ fn remove_file_program(
         // Do not remove an element that did not reach NULL: disposal would then
         // free a live GObject while the parent may still reference it, which is
         // the fault this path exists to prevent. The branch is already detached
-        // from both selectors, so it can no longer feed the output graph.
+        // from both selectors, so it can no longer feed the output graph. The
+        // request pads are intentionally not released because stop was not
+        // verified.
         return Err(EngineError::ProgramRetirement(format!(
             "outgoing program branch did not reach NULL: {}",
             last_failures.join("; ")
         )));
     }
+
+    // Release the request pads only after verified NULL and before removing
+    // elements. The earlier FlushStart was local to these sink pads; no
+    // FlushStop is sent and no selector setting is changed.
+    video_selector.release_request_pad(&program.video_pad);
+    audio_selector.release_request_pad(&program.audio_pad);
 
     let mut removal_failures = Vec::new();
     for element in program.elements.iter().rev() {
