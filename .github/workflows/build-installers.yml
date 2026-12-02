@@ -221,6 +221,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
           sudo ln -sf /usr/bin/ffmpeg /usr/local/bin/ffmpeg.exe
           export TOWNLIGHT_FFMPEG=/usr/bin/ffmpeg
+          # The engine's caption path uses tttocea708, which the project ships as
+          # gst-plugin-closedcaption instead of taking it from the distribution. Build the
+          # same two helper plugins the package builds and put them on the plugin path.
+          helpers="${RUNNER_TEMP:?RUNNER_TEMP is required}/helper-plugins"
+          for plugin in audiofx closedcaption; do
+            cargo +1.100.0 info "gst-plugin-$plugin@0.15.4" >/dev/null
+            manifest=
+            for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"gst-plugin-$plugin-0.15.4/Cargo.toml"; do
+              if [ -f "$candidate" ]; then
+                manifest=$candidate
+                break
+              fi
+            done
+            if [ -z "$manifest" ]; then
+              echo "no downloaded source for gst-plugin-$plugin" >&2
+              exit 1
+            fi
+            CARGO_TARGET_DIR="$helpers" cargo +1.100.0 build --locked --release -j 3 --manifest-path "$manifest"
+          done
+          export GST_PLUGIN_PATH_1_0="$helpers/release"
+          if command -v gst-inspect-1.0 >/dev/null 2>&1; then
+            gst-inspect-1.0 tttocea708 >/dev/null || { echo "tttocea708 is not visible to GStreamer" >&2; exit 1; }
+          fi
           artifacts_dir="${RUNNER_TEMP:?RUNNER_TEMP is required}/civiccast-installers"
           test -d "$artifacts_dir"
           log="${RUNNER_TEMP}/take-return-timing.log"
