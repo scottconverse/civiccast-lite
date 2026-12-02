@@ -168,6 +168,10 @@ comm -13 "$build/plugins-actual.txt" "$build/plugins-inventory.txt" > "$build/pl
 if [ -s "$build/plugins-missing.txt" ]; then
     die "inventoried plugins missing from the payload: $(tr '\n' ' ' < "$build/plugins-missing.txt")"
 fi
+printf 'license inventory: %s components, %s plugin files, %s files total\n' \
+    "$(tr -d ' ' < "$build/inventoried-components.txt" | grep -c .)" \
+    "$(grep -c . "$build/plugins-actual.txt")" \
+    "$shipped"
 rm -rf "$payload"
 
 mv "$built_pkg" "$pkg"

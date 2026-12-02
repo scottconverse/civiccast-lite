@@ -110,7 +110,7 @@ sh installer/macos/build.sh "$CARGO_TARGET_DIR/release" "$build/$runtime" \
 shasum -a 256 "$build/CivicCast-Lite-$version-arm64-$short.pkg"
 ```
 
-The [package script](../installer/macos/build.sh) sets a relative loader path and applies an ad hoc signature to each station executable. This is the signing level used by the existing macOS release. The package also carries `BUILD-PROVENANCE.txt` at its root and the vendored GStreamer component licenses under `licenses/`; both are asserted after the package is built, and every bundled `libgst*.dylib` must appear in `licenses/PLUGIN-INVENTORY.txt`.
+The [package script](../installer/macos/build.sh) sets a relative loader path and applies an ad hoc signature to each station executable. This is the signing level used by the existing macOS release. The package also carries `BUILD-PROVENANCE.txt` at its root and the vendored GStreamer component licenses under `licenses/`; both are asserted after the package is built, and every plugin in the bundled `media/lib/gstreamer-1.0` must appear in `licenses/PLUGIN-INVENTORY.txt`. Core libraries in `media/lib` are covered by `licenses/INVENTORY.txt` rather than the plugin list.
 
 ## Ubuntu 26.04 amd64
 
