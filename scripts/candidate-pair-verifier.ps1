@@ -395,7 +395,10 @@ function Get-TownLightCandidateIdentity {
     }
 
     $product = Assert-TownLightCandidateString -Manifest $manifest -Name 'product' -Pattern '^TownLight Station$' -Code 'product_invalid'
-    $version = Assert-TownLightCandidateString -Manifest $manifest -Name 'version' -Pattern '^(?:0\.1\.0|0\.1\.0\.14)$' -Code 'version_invalid'
+    # The candidate version comes from the manifest, so the next release validates without an
+    # edit here. Only dot-separated integers are accepted: no prerelease, build metadata or
+    # path characters, because the value is part of the installer filename below.
+    $version = Assert-TownLightCandidateString -Manifest $manifest -Name 'version' -Pattern '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$' -Code 'version_invalid'
     $expectedInstallerName = "TownLight-Station-$version-x64-setup.exe"
     $sourceCommit = Assert-TownLightCandidateString -Manifest $manifest -Name 'source_commit' -Pattern '^[0-9a-f]{40}$' -Code 'source_commit_invalid'
     $installerName = Assert-TownLightCandidateString -Manifest $manifest -Name 'installer' -Pattern ('^' + [regex]::Escape($expectedInstallerName) + '$') -Code 'installer_name_invalid'

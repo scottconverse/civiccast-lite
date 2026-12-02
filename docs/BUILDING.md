@@ -145,26 +145,27 @@ curl -fL --retry 2 "https://gstreamer.freedesktop.org/src/gstreamer/$source" -o 
 )
 
 export CARGO_TARGET_DIR="$build/plugins"
-export CARGO_PROFILE_DEV_DEBUG=0
 for plugin in audiofx closedcaption; do
     cargo +1.100.0 info "gst-plugin-$plugin@0.15.4"
     for manifest in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"gst-plugin-$plugin-0.15.4/Cargo.toml"; do
         if test -f "$manifest"; then
-            cargo +1.100.0 build --locked --manifest-path "$manifest"
+            cargo +1.100.0 build --locked --release --manifest-path "$manifest"
             break
         fi
     done
 done
-sh installer/ubuntu/runtime.sh "$build/core-stage/usr" "$CARGO_TARGET_DIR/debug" \
+sh installer/ubuntu/runtime.sh "$build/core-stage/usr" "$CARGO_TARGET_DIR/release" \
     "$build/runtime.tar" "$build/gstreamer-1.28.6/COPYING"
-unset CARGO_PROFILE_DEV_DEBUG
 
 export CARGO_TARGET_DIR="$build/target"
-cargo +1.100.0 build --locked -p stationd -p channel-worker
+cargo +1.100.0 build --locked --release -p stationd -p channel-worker
 runtime_sha=$(sha256sum "$build/runtime.tar" | cut -d ' ' -f 1)
-sh installer/ubuntu/build.sh "$CARGO_TARGET_DIR/debug" "$build/runtime.tar" \
+sh installer/ubuntu/build.sh "$CARGO_TARGET_DIR/release" "$build/runtime.tar" \
     "$runtime_sha" "$version" "$build/CivicCast-Lite-$version-ubuntu26-amd64.deb"
 sha256sum "$build/CivicCast-Lite-$version-ubuntu26-amd64.deb"
 ```
 
-The reference Linux package uses Cargo's default profile. The app embeds the checked-in console assets on Unix. To refresh them after a frontend change, run `npm ci --ignore-scripts --no-audit` and `npm run build` in `web/operator` and commit the updated assets.
+The reference Linux package uses Cargo's release profile, as the shipped package does. The app
+embeds the checked-in console assets on Unix. To refresh them after a frontend change, run
+`npm ci --ignore-scripts --no-audit` and `npm run build` in `web/operator` and commit the updated
+assets.

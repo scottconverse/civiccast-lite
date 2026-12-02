@@ -82,7 +82,8 @@ meson setup "$build/core-build" "$build/gstreamer-1.28.6" \
 ninja -C "$build/core-build" -j3
 DESTDIR="$build/core-stage" meson install -C "$build/core-build"
 
-export CARGO_PROFILE_DEV_DEBUG=0
+# The shipped package uses Cargo's release profile. The default profile shipped 0.1.0.15
+# with a 223 MB stationd and a 101 MB channel-worker.
 export CARGO_INCREMENTAL=0
 
 for plugin in audiofx closedcaption; do
@@ -91,28 +92,26 @@ for plugin in audiofx closedcaption; do
     for manifest in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"gst-plugin-$plugin-0.15.4/Cargo.toml"; do
         [ -f "$manifest" ] || continue
         CARGO_TARGET_DIR="$build/plugins" \
-            cargo +1.100.0 build --locked -j 3 --manifest-path "$manifest"
+            cargo +1.100.0 build --locked --release -j 3 --manifest-path "$manifest"
         found=1
         break
     done
     [ -n "$found" ] || fail "no lockfile for gst-plugin-$plugin-0.15.4"
 done
 
-unset CARGO_PROFILE_DEV_DEBUG
-
 sh installer/ubuntu/runtime.sh \
     "$build/core-stage/usr" \
-    "$build/plugins/debug" \
+    "$build/plugins/release" \
     "$build/runtime.tar" \
     "$build/gstreamer-1.28.6/COPYING"
 
 CARGO_TARGET_DIR="$build/target" \
-    cargo +1.100.0 build --locked -j 3 -p stationd -p channel-worker
+    cargo +1.100.0 build --locked --release -j 3 -p stationd -p channel-worker
 
 runtime_sha=$(sha256sum "$build/runtime.tar" | cut -d ' ' -f 1)
 
 sh installer/ubuntu/build.sh \
-    "$build/target/debug" \
+    "$build/target/release" \
     "$build/runtime.tar" \
     "$runtime_sha" \
     "$VERSION" \
