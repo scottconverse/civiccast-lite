@@ -251,7 +251,10 @@ jobs:
             cargo +1.100.0 test --locked --release -p station-media-engine \
               --test persistent_udp program_take_and_fallback_return_do_not_pause_decoded_output \
               -- --test-threads=1 --nocapture 2>&1 | tee "$log"
-          grep -E '^TAKEPROBE ' "$log" > "$artifacts_dir/take-return-timing.txt"
+          # The test harness prints "test <name> ... " without a newline before the test's own
+          # first line, so the take measurement shares a line with that prefix. Keep the
+          # TAKEPROBE text wherever it starts.
+          sed -n 's/^.*\(TAKEPROBE \)/\1/p' "$log" > "$artifacts_dir/take-return-timing.txt"
           grep -q '^TAKEPROBE test take_request_ms=' "$artifacts_dir/take-return-timing.txt"
           grep -q '^TAKEPROBE test return_request_ms=' "$artifacts_dir/take-return-timing.txt"
           echo "take and return timing recorded:"
