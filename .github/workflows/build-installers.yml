@@ -182,7 +182,7 @@ jobs:
   ubuntu:
     name: Build Ubuntu installer
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -200,6 +200,31 @@ jobs:
           PACKAGE_VERSION: ${{ inputs.version }}
         run: |
           sh installer/ubuntu/build-hosted.sh "$PACKAGE_VERSION" "$RUNNER_TEMP/civiccast-installers"
+
+      # The take and return pauses are timed once per release build so the Linux
+      # artifact carries a measurement rather than an inherited claim. The focused
+      # test asserts first picture within 500 ms of a take and no arrival delay
+      # beyond the pipeline's own timeline gap; it prints a TAKEPROBE line for the
+      # take and another for the return, which are kept next to the package.
+      - name: Prove decoded take and return timing at the release profile
+        if: ${{ inputs.run_installed_checks }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          artifacts_dir="${RUNNER_TEMP:?RUNNER_TEMP is required}/civiccast-installers"
+          test -d "$artifacts_dir"
+          log="${RUNNER_TEMP}/take-return-timing.log"
+          CARGO_TARGET_DIR="${RUNNER_TEMP}/take-return-target" \
+            cargo +1.100.0 test --locked --release -p station-media-engine \
+              --test persistent_udp program_take_and_fallback_return_do_not_pause_decoded_output \
+              -- --test-threads=1 --nocapture 2>&1 | tee "$log"
+          grep -E '^TAKEPROBE ' "$log" > "$artifacts_dir/take-return-timing.txt"
+          grep -q '^TAKEPROBE test take_request_ms=' "$artifacts_dir/take-return-timing.txt"
+          grep -q '^TAKEPROBE test return_request_ms=' "$artifacts_dir/take-return-timing.txt"
+          echo "take and return timing recorded:"
+          grep -E '^TAKEPROBE test (take|return)_request_ms=' "$artifacts_dir/take-return-timing.txt"
 
       - name: Record source provenance
         shell: bash
