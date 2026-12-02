@@ -3365,6 +3365,12 @@ impl ChannelController {
         job: &DispatchJob,
     ) -> Result<DispatchStatus, OrchestrationError> {
         if self.loaded_report_id.as_deref() != Some(job.report.report_id.as_str()) {
+            // The worker needs the stored measurement, not a level this side
+            // invents: a failed or absent gate passes as `None` and plays at
+            // 0 dB.
+            let measured_lufs_milli = store
+                .read_playout_loudness(&job.asset.asset_id)
+                .map_err(OrchestrationError::Storage)?;
             let event = self
                 .supervisor
                 .command(
@@ -3372,6 +3378,7 @@ impl ChannelController {
                     ChannelCommand::LoadAsset {
                         asset_id: job.asset.asset_id.clone(),
                         media_path: job.asset.media_path.clone(),
+                        measured_lufs_milli,
                     },
                     self.command_timeout.max(MEDIA_LOAD_TIMEOUT),
                 )
@@ -6842,7 +6849,7 @@ mod tests {
             decode_command_frame(&encode_command_frame(&dispatch).unwrap()).unwrap(),
             dispatch
         );
-        assert_eq!(dispatch.version.major, 12);
+        assert_eq!(dispatch.version.major, 13);
 
         let journal = root
             .join("channel-journals")
@@ -6897,7 +6904,7 @@ mod tests {
         );
         assert_eq!(facts[0].report_id, REPORT_ID);
         assert_eq!(facts[0].asset_sha256, ASSET_ID);
-        assert_eq!(PROTOCOL_VERSION.major, 12);
+        assert_eq!(PROTOCOL_VERSION.major, 13);
 
         super::replay_scheduled_take_journal(&store, &journal, CHANNEL_ID).unwrap();
         assert_eq!(

@@ -97,8 +97,9 @@ fn round_trips_scheduled_take_command_and_on_air_event() {
 #[test]
 fn protocol_requires_the_scheduled_recording_capability_major() {
     // A worker that cannot enforce the independent bounded scheduled-recording
-    // contract must not participate in a mixed-version station.
-    assert_eq!(PROTOCOL_VERSION.major, 12);
+    // contract, or that loads assets without their stored loudness measurement,
+    // must not participate in a mixed-version station.
+    assert_eq!(PROTOCOL_VERSION.major, 13);
 }
 
 fn fallback_tone() -> WorkerFallbackTone {
@@ -645,6 +646,7 @@ fn round_trips_asset_load_and_take_commands() {
         ChannelCommand::LoadAsset {
             asset_id: "a".repeat(64),
             media_path: r"C:\ProgramData\TownLight Station\media\asset.ts".into(),
+            measured_lufs_milli: Some(-23_400),
         },
         ChannelCommand::TakeAsset {
             asset_id: "a".repeat(64),

@@ -56,8 +56,18 @@ fn post_mux_capture_is_bounded_decodable_and_does_not_interrupt_playout() {
     )
     .expect("the persistent proof graph must start");
     assert_eq!(playout.output_variant_count(), 1);
+    // Production loads an asset with the loudness its ingest measured and stored
+    // in asset_loudness_analysis; the variant then applies a fixed gain to its
+    // target. This fixture measures the canonical file with the same analyzer the
+    // ingest gate uses, so the test models a measured asset instead of the
+    // unmeasured path, which carries 0 dB by contract.
+    let measured_lufs_milli = (canonical_measurement.integrated_lufs * 1_000.0).round() as i32;
     playout
-        .load_asset(&asset.asset_id, &asset.stored_path)
+        .load_asset_with_loudness(
+            &asset.asset_id,
+            &asset.stored_path,
+            Some(measured_lufs_milli),
+        )
         .expect("the canonical asset must load while fallback remains on air");
     playout
         .take_program_at(0)

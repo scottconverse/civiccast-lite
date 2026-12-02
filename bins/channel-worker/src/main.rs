@@ -1243,7 +1243,8 @@ fn decide_event(
         ChannelCommand::LoadAsset {
             asset_id,
             media_path,
-        } => match media.load_asset(asset_id, media_path) {
+            measured_lufs_milli,
+        } => match media.load_asset_with_loudness(asset_id, media_path, *measured_lufs_milli) {
             Ok(()) => {
                 *loaded_asset = Some(asset_id.clone());
                 (
