@@ -16,7 +16,7 @@ The `windows-service` Rust crate is available under MIT OR Apache-2.0 from <http
 
 The Windows setup executable is produced with Inno Setup. Inno Setup source, license, and commercial-use terms are available from <https://jrsoftware.org/isinfo.php>.
 
-The development installation used for machine tests may contain additional plugins that Townlight Station does not call. Product packaging will inventory and ship only required runtime components, preserve their license files, and provide corresponding-source notices where a component's license requires them.
+Every package ships the license texts for the components it redistributes. Windows and Ubuntu keep the upstream GStreamer runtime's own `share/licenses` and `share/doc` trees beside the bundled runtime. The macOS package carries the same 1.28.6 component texts under `licenses/` with an `INVENTORY.txt` naming each component's files and a `PLUGIN-INVENTORY.txt` listing the bundled GStreamer plugin libraries; the package build fails when a bundled plugin is not in that inventory or a component directory is missing. The texts are part of the reviewable source at [`installer/licenses/gstreamer`](installer/licenses/gstreamer).
 
 Townlight Station's bounded future transport-capture packaging lane carries the
 unmodified TSDuck Windows x64 portable runtime. TSDuck is distributed under the

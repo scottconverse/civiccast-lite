@@ -88,9 +88,12 @@
 #ifndef OutputDirectory
   #error OutputDirectory must be supplied by build-installer.ps1
 #endif
+#ifndef ProvenancePath
+  #error ProvenancePath must be supplied by build-installer.ps1
+#endif
 
 #define ProductName "TownLight Station"
-#define ProductVersion "0.1.0.15"
+#define ProductVersion "0.1.0.16"
 #define ServiceName "TownLightStation"
 #define UpdaterServiceName "TownLightStationUpdater"
 #define GStreamerFile "gstreamer-1.0-msvc-x86_64-1.28.6.exe"
@@ -123,7 +126,7 @@ CloseApplications=yes
 RestartApplications=no
 UninstallDisplayName=TownLight Station
 UninstallDisplayIcon={app}\stationd.exe
-VersionInfoVersion=0.1.0.15
+VersionInfoVersion=0.1.0.16
 VersionInfoCompany=TownLight
 VersionInfoDescription=TownLight Station installer
 VersionInfoProductName=TownLight Station
@@ -145,6 +148,7 @@ Source: "{#CaptionDecoderLicensePath}"; DestName: "caption-decoder-LICENSE.txt";
 Source: "{#TSDuckRuntimeArchive}"; DestName: "{#TSDuckArchiveName}"; Flags: dontcopy noencryption
 Source: "..\scripts\tsduck-runtime.ps1"; DestName: "tsduck-runtime.ps1"; Flags: dontcopy noencryption
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ProvenancePath}"; DestName: "BUILD-PROVENANCE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
@@ -162,8 +166,8 @@ const
   UpdaterServiceName = '{#UpdaterServiceName}';
   RuntimeSha256 = '{#GStreamerSha256}';
   CandidateCommit = '{#SourceCommit}';
-  // Strict SemVer Windows runtime authority for setup/updater receipts and generated manifests; four-part package 0.1.0.15 remains AppVersion/ProductVersion/VersionInfoVersion, Windows filename, and hosted candidate manifest.
-  RuntimeVersion = '0.1.15';
+  // Strict SemVer Windows runtime authority for setup/updater receipts and generated manifests; four-part package 0.1.0.16 remains AppVersion/ProductVersion/VersionInfoVersion, Windows filename, and hosted candidate manifest.
+  RuntimeVersion = '0.1.16';
   StationdSha256 = '{#StationdSha256}';
   ChannelWorkerSha256 = '{#ChannelWorkerSha256}';
   NasPublisherSha256 = '{#NasPublisherSha256}';

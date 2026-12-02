@@ -1,5 +1,14 @@
 # CivicCast Lite changelog
 
+## v0.1.0.16 candidate
+
+- Build the Ubuntu package with Cargo's release profile; 0.1.0.15 shipped default-profile binaries.
+- Take the candidate version from the manifest in the candidate-pair verifier instead of a fixed list.
+- Embed `BUILD-PROVENANCE.txt` in all three packages and upload it beside the Windows setup; the Windows job now fails when the dispatched version differs from the Inno Setup product version.
+- Put the first nine characters of the source commit in the macOS and Ubuntu package filenames.
+- Ship the GStreamer 1.28.6 component license texts inside the macOS package, with an inventory the build checks against the bundled plugins.
+- Boot the previous launchd job out before bootstrapping it, so a macOS upgrade over a running station can install.
+
 ## v0.1.0.15 candidate
 
 - License first-party CivicCast Lite code and documentation under Apache-2.0, including retained TownLight material; keep third-party terms and notices; previously distributed versions retain their original licenses.

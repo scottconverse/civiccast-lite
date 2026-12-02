@@ -21,7 +21,16 @@ case $OUTDIR in
     *) fail "output dir must be absolute: $OUTDIR" ;;
 esac
 
-pkgname="CivicCast-Lite-$VERSION-ubuntu26-amd64.deb"
+COMMIT=${SOURCE_COMMIT:-${GITHUB_SHA:-}}
+case $COMMIT in
+    *[!0-9a-f]*) fail "SOURCE_COMMIT must be lowercase hex: $COMMIT" ;;
+esac
+[ "${#COMMIT}" -eq 40 ] || fail "SOURCE_COMMIT must be a full 40-character commit: $COMMIT"
+export SOURCE_COMMIT="$COMMIT"
+export SOURCE_REF="${SOURCE_REF:-${GITHUB_REF:-local}}"
+export BUILD_WORKFLOW_RUN="${BUILD_WORKFLOW_RUN:-${GITHUB_RUN_ID:-local}}"
+
+pkgname="CivicCast-Lite-$VERSION-ubuntu26-amd64-${COMMIT%"${COMMIT#?????????}"}.deb"
 for f in "$OUTDIR/SHA256SUMS.txt" "$OUTDIR/$pkgname"; do
     if [ -e "$f" ] || [ -L "$f" ]; then
         fail "output destination already exists: $f"
@@ -115,6 +124,7 @@ sh installer/ubuntu/build.sh \
     "$build/runtime.tar" \
     "$runtime_sha" \
     "$VERSION" \
+    "$COMMIT" \
     "$build/$pkgname"
 
 test -f "$build/$pkgname" || fail "installer not produced"
@@ -126,6 +136,15 @@ dpkg-deb --contents "$build/$pkgname" >/dev/null || fail "invalid deb contents"
 pkgver=$(dpkg-deb -f "$build/$pkgname" Version)
 [ "$pkgver" = "$VERSION" ] \
     || fail "installer version $pkgver does not match $VERSION"
+
+provenance="$build/BUILD-PROVENANCE.txt"
+dpkg-deb --fsys-tarfile "$build/$pkgname" \
+    | tar -xO ./usr/share/doc/civiccast-lab/BUILD-PROVENANCE.txt > "$provenance" \
+    || fail "package has no BUILD-PROVENANCE.txt"
+[ "$(sed -n 's/^source_commit: //p' "$provenance")" = "$COMMIT" ] \
+    || fail "package provenance does not record $COMMIT"
+[ "$(sed -n 's/^package_version: //p' "$provenance")" = "$VERSION" ] \
+    || fail "package provenance does not record version $VERSION"
 
 mkdir -p "$OUTDIR"
 OUTDIR=$(CDPATH= cd -- "$OUTDIR" && pwd)

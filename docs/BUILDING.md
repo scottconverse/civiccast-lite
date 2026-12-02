@@ -6,11 +6,11 @@ Git tracks the application, portal, operator console, lockfiles and packaging sc
 
 ## GitHub-hosted installer candidates
 
-Run [Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) from the branch you want to package. The three jobs check out the same source revision on fresh Windows x64, macOS arm64, and Ubuntu 26.04 amd64 runners. Set the package version for macOS and Ubuntu at dispatch. The Windows job uses the product version in the Inno Setup definition.
+Run [Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) from the branch you want to package. The three jobs check out the same source revision on fresh Windows x64, macOS arm64, and Ubuntu 26.04 amd64 runners. Set the package version at dispatch and set the same version in `installer/TownLightStation.iss`; the Windows job fails when the two differ. All three packages carry `BUILD-PROVENANCE.txt` with the source commit, ref, platform, timestamp and workflow run, and the macOS and Ubuntu filenames also carry the first nine characters of that commit.
 
 Download the three artifacts from the workflow run. Verify the Windows setup SHA-256 against `candidate-manifest.json` and the macOS and Ubuntu packages against their `SHA256SUMS.txt` files. The run page identifies the source commit. These are build candidates. The Windows setup is unsigned, and the release signing procedure remains separate.
 
-For this release the Windows setup package reports `0.1.0.14`. Its runtime and updater receipts use the matching semantic version `0.1.14` and record the same source commit.
+For a `0.1.0.16` candidate the Windows setup package reports `0.1.0.16`. Its runtime and updater receipts use the matching semantic version `0.1.16` and record the same source commit.
 
 Select `use_signed_gstreamer` to embed the exact re-signed Windows GStreamer installer shipped as a [v0.1.0.13 build input](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.13). The Windows SDK installation uses the pinned upstream installer. The workflow verifies the SHA-256 and Authenticode provenance of the redistributable before embedding it.
 
@@ -37,7 +37,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File installer/build-installer.ps1
 ```
 
-The build emits the candidate setup and `candidate-manifest.json` under `dist`. The manifest records the payload hashes and source commit. If rebuilding the console changes tracked files, commit the intended changes before making the release candidate.
+The build emits the candidate setup, `BUILD-PROVENANCE.txt` and `candidate-manifest.json` under `dist`. The manifest records the payload hashes and source commit. If rebuilding the console changes tracked files, commit the intended changes before making the release candidate.
 
 For the signed redistributable, download `gstreamer-1.28.6-windows-x64-civiccast-signed.exe` from `v0.1.0.13` and verify SHA-256 `daf7cf53c5ed1d58b802143d34fea6645d8ac92c3a954e0219d7d3a42b135d4f`. Store it alongside the upstream installer in `%LOCALAPPDATA%\Temp\TownLightStation-Toolchain-20260820`, then pass `-UseSignedGStreamer` to `installer/build-installer.ps1`. The build checks the committed signing receipt and the file's Authenticode signature and timestamp.
 
@@ -68,7 +68,7 @@ Use an Apple Silicon host with Xcode Command Line Tools and Rust 1.100.0 from ru
 
 ```sh
 set -eu
-version=0.1.0.14                      # Set the version being built.
+version=0.1.0.16                      # Set the version being built.
 build=$(mktemp -d)
 prefix="$build/gstreamer"
 runtime=gstreamer-1.0-1.28.6-universal.pkg
@@ -103,12 +103,14 @@ export CARGO_TARGET_DIR="$build/target"
 export RUSTFLAGS="-C link-arg=-Wl,-rpath,$prefix/lib -L native=$prefix/lib"
 test "$(pkg-config --modversion gstreamer-1.0)" = 1.28.6
 cargo +1.100.0 build --locked --release -p stationd -p channel-worker
+commit=$(git rev-parse HEAD)
+short=$(printf '%s' "$commit" | cut -c1-9)
 sh installer/macos/build.sh "$CARGO_TARGET_DIR/release" "$build/$runtime" \
-    "$version" "$build/CivicCast-Lite-$version-arm64.pkg"
-shasum -a 256 "$build/CivicCast-Lite-$version-arm64.pkg"
+    "$version" "$commit" "$build/CivicCast-Lite-$version-arm64-$short.pkg"
+shasum -a 256 "$build/CivicCast-Lite-$version-arm64-$short.pkg"
 ```
 
-The [package script](../installer/macos/build.sh) sets a relative loader path and applies an ad hoc signature to each station executable. This is the signing level used by the existing macOS release.
+The [package script](../installer/macos/build.sh) sets a relative loader path and applies an ad hoc signature to each station executable. This is the signing level used by the existing macOS release. The package also carries `BUILD-PROVENANCE.txt` at its root and the vendored GStreamer component licenses under `licenses/`; both are asserted after the package is built, and every bundled `libgst*.dylib` must appear in `licenses/PLUGIN-INVENTORY.txt`.
 
 ## Ubuntu 26.04 amd64
 
@@ -128,7 +130,7 @@ From the checkout root:
 
 ```sh
 set -eu
-version=0.1.0.14                      # Set the version being built.
+version=0.1.0.16                      # Set the version being built.
 build=$(mktemp -d)
 source=gstreamer-1.28.6.tar.xz
 curl -fL --retry 2 "https://gstreamer.freedesktop.org/src/gstreamer/$source" -o "$build/$source"
@@ -159,10 +161,13 @@ sh installer/ubuntu/runtime.sh "$build/core-stage/usr" "$CARGO_TARGET_DIR/releas
 
 export CARGO_TARGET_DIR="$build/target"
 cargo +1.100.0 build --locked --release -p stationd -p channel-worker
+commit=$(git rev-parse HEAD)
+short=$(printf '%s' "$commit" | cut -c1-9)
 runtime_sha=$(sha256sum "$build/runtime.tar" | cut -d ' ' -f 1)
 sh installer/ubuntu/build.sh "$CARGO_TARGET_DIR/release" "$build/runtime.tar" \
-    "$runtime_sha" "$version" "$build/CivicCast-Lite-$version-ubuntu26-amd64.deb"
-sha256sum "$build/CivicCast-Lite-$version-ubuntu26-amd64.deb"
+    "$runtime_sha" "$version" "$commit" \
+    "$build/CivicCast-Lite-$version-ubuntu26-amd64-$short.deb"
+sha256sum "$build/CivicCast-Lite-$version-ubuntu26-amd64-$short.deb"
 ```
 
 The reference Linux package uses Cargo's release profile, as the shipped package does. The app

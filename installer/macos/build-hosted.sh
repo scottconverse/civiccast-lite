@@ -26,7 +26,16 @@ case "$out" in
 esac
 mkdir -p "$out"
 
-pkg_name="CivicCast-Lite-$version-arm64.pkg"
+commit=${SOURCE_COMMIT:-${GITHUB_SHA:-}}
+case "$commit" in
+    *[!0-9a-f]*) die "SOURCE_COMMIT must be lowercase hex: $commit" ;;
+esac
+[ "${#commit}" -eq 40 ] || die "SOURCE_COMMIT must be a full 40-character commit: $commit"
+export SOURCE_COMMIT="$commit"
+export SOURCE_REF="${SOURCE_REF:-${GITHUB_REF:-local}}"
+export BUILD_WORKFLOW_RUN="${BUILD_WORKFLOW_RUN:-${GITHUB_RUN_ID:-local}}"
+
+pkg_name="CivicCast-Lite-$version-arm64-${commit%"${commit#?????????}"}.pkg"
 pkg="$out/$pkg_name"
 sha_file="$out/SHA256SUMS.txt"
 if [ -e "$pkg" ] || [ -L "$pkg" ]; then
@@ -98,7 +107,7 @@ cargo +1.100.0 build --locked --release --jobs 3 -p stationd -p channel-worker
 built_pkg="$build/$pkg_name"
 (
     cd "$root"
-    sh installer/macos/build.sh "$CARGO_TARGET_DIR/release" "$build/$runtime" "$version" "$built_pkg"
+    sh installer/macos/build.sh "$CARGO_TARGET_DIR/release" "$build/$runtime" "$version" "$commit" "$built_pkg"
 )
 
 validate="$build/validate.pkg"
@@ -119,6 +128,47 @@ if [ -f "$validate/Distribution" ]; then
     grep -q '<installer-gui-script' "$validate/Distribution" || die "bad Distribution metadata"
 fi
 rm -rf "$validate"
+
+# The payload must carry the build identity and the vendored component licenses, so a
+# packaging change cannot silently drop either of them.
+payload="$build/payload"
+rm -rf "$payload"
+pkgutil --expand-full "$built_pkg" "$payload"
+provenance=$(find "$payload" -type f -name 'BUILD-PROVENANCE.txt' -path '*app/*')
+[ -n "$provenance" ] || die "payload has no BUILD-PROVENANCE.txt"
+[ "$(printf '%s\n' "$provenance" | grep -c .)" -eq 1 ] || die "payload has more than one BUILD-PROVENANCE.txt"
+[ "$(sed -n 's/^source_commit: //p' "$provenance")" = "$commit" ] || die "BUILD-PROVENANCE.txt does not record $commit"
+[ "$(sed -n 's/^package_version: //p' "$provenance")" = "$version" ] || die "BUILD-PROVENANCE.txt does not record version $version"
+
+licenses_src="$script_dir/../licenses/gstreamer"
+inventory=$(find "$payload" -type f -path '*app/licenses/INVENTORY.txt')
+[ -n "$inventory" ] || die "payload has no vendored license inventory"
+[ "$(printf '%s\n' "$inventory" | grep -c .)" -eq 1 ] || die "payload has more than one license inventory"
+licenses_dir=$(dirname "$inventory")
+staged=$(find "$licenses_src" -type f | wc -l | tr -d ' ')
+shipped=$(find "$licenses_dir" -type f | wc -l | tr -d ' ')
+[ "$staged" = "$shipped" ] || die "packaged license files ($shipped) do not match the vendored tree ($staged)"
+awk -F'|' '$1 !~ /^#/ && NF == 2 { print $1 }' "$licenses_dir/INVENTORY.txt" > "$build/inventoried-components.txt"
+[ -s "$build/inventoried-components.txt" ] || die "license inventory lists no components"
+while IFS= read -r component; do
+    [ -d "$licenses_dir/$component" ] || die "license directory is missing from the package: $component"
+    [ -n "$(ls -A "$licenses_dir/$component")" ] || die "license directory is empty in the package: $component"
+done < "$build/inventoried-components.txt"
+
+gst_dir=$(find "$payload" -type d -path '*app/media/lib/gstreamer-1.0')
+[ -n "$gst_dir" ] || die "payload has no GStreamer plugin directory"
+[ "$(printf '%s\n' "$gst_dir" | grep -c .)" -eq 1 ] || die "payload has more than one GStreamer plugin directory"
+find "$gst_dir" -maxdepth 1 -type f -name '*.dylib' -exec basename {} \; | sort > "$build/plugins-actual.txt"
+sed -e '/^#/d' -e '/^$/d' "$licenses_dir/PLUGIN-INVENTORY.txt" | sort > "$build/plugins-inventory.txt"
+comm -23 "$build/plugins-actual.txt" "$build/plugins-inventory.txt" > "$build/plugins-unmapped.txt"
+if [ -s "$build/plugins-unmapped.txt" ]; then
+    die "payload plugins without a license inventory entry: $(tr '\n' ' ' < "$build/plugins-unmapped.txt")"
+fi
+comm -13 "$build/plugins-actual.txt" "$build/plugins-inventory.txt" > "$build/plugins-missing.txt"
+if [ -s "$build/plugins-missing.txt" ]; then
+    die "inventoried plugins missing from the payload: $(tr '\n' ' ' < "$build/plugins-missing.txt")"
+fi
+rm -rf "$payload"
 
 mv "$built_pkg" "$pkg"
 

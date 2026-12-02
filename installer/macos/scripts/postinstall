@@ -38,4 +38,25 @@ if ! test -e "$base/state/station.db"; then
         "$base/app/bin/stationd" auth issue-bootstrap-handoff \
         --database "$base/state/station.db" --handoff "$base/state/operator-bootstrap.capability"
 fi
-launchctl bootstrap system /Library/LaunchDaemons/org.civiccast.lab.plist
+label=org.civiccast.lab
+plist="/Library/LaunchDaemons/$label.plist"
+# An in-place upgrade installs over a loaded job. Bootstrap fails with "service already
+# loaded" in that case, which aborts the whole package install under set -eu, so boot the
+# previous job out first and wait for it to leave launchd.
+if launchctl print "system/$label" >/dev/null 2>&1; then
+    launchctl bootout "system/$label" >/dev/null 2>&1 || true
+    attempt=0
+    while launchctl print "system/$label" >/dev/null 2>&1; do
+        attempt=$((attempt + 1))
+        test "$attempt" -le 20 || { printf 'error: %s did not boot out\n' "$label" >&2; exit 1; }
+        sleep 0.5
+    done
+fi
+attempt=0
+until launchctl bootstrap system "$plist" 2>/dev/null; do
+    attempt=$((attempt + 1))
+    test "$attempt" -le 3 || { printf 'error: launchctl bootstrap failed for %s\n' "$label" >&2; exit 1; }
+    sleep 1
+done
+launchctl print "system/$label" >/dev/null 2>&1 \
+    || { printf 'error: %s is not loaded after install\n' "$label" >&2; exit 1; }
