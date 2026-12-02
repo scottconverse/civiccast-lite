@@ -22,7 +22,9 @@ pub use automation_summary_authority::{
     AutomationSummaryJobRequest, AutomationSummaryJobState, AutomationSummaryOutput,
     AutomationSummaryTranscript, CloudSummaryProviderConfigHistory, cloud_summary_authority_digest,
 };
-pub use media_lifecycle_authority::{AssetRetentionHistoryEntry, MediaLifecycleScanResult};
+pub use media_lifecycle_authority::{
+    AssetRetentionHistoryEntry, IndexedResumeFailure, IndexedResumeRecord, MediaLifecycleScanResult,
+};
 pub use ott_authority::{
     OttAuthorityError, OttBeaconCollection, OttCatalogHistoryEntry, OttSessionIssue,
 };

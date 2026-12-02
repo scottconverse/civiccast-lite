@@ -119,6 +119,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gstreamer",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

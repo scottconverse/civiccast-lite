@@ -2301,6 +2301,70 @@ impl PersistentPlayout {
         Ok(())
     }
 
+    /// Takes a worker-verified indexed-resume derivative at a nonzero media
+    /// offset. The caller has already authenticated the derivative path,
+    /// size and digest. The parked canonical programme branch is kept live and
+    /// reusable until this take succeeds: a failed take retires only the
+    /// derivative, restores the parked branch pointers and gain, and relies on
+    /// `select(SourceRole::Program)`'s existing rollback so the active source
+    /// and fallback tone stay consistent. The canonical asset is never
+    /// reloaded, rehashed or remuxed here.
+    pub fn take_verified_resume_program_at(
+        &mut self,
+        media_path: impl AsRef<Path>,
+        measured_lufs_milli: Option<i32>,
+        media_offset_ms: u64,
+    ) -> Result<(), EngineError> {
+        if self.active_source()? == SourceRole::Program {
+            return Err(EngineError::LoadRequiresFallback);
+        }
+        let parked = self.file_program.take();
+        let previous_video_pad = self.video_program_pad.clone();
+        let previous_audio_pad = self.audio_program_pad.clone();
+        let previous_lufs = self.program_measured_lufs_milli;
+        let derivative = match self.install_validated_file_program(media_path.as_ref()) {
+            Ok(program) => program,
+            Err(error) => {
+                if let Some(parked) = parked {
+                    self.file_program = Some(parked);
+                }
+                return Err(error);
+            }
+        };
+        self.video_program_pad = derivative.video_pad.clone();
+        self.audio_program_pad = derivative.audio_pad.clone();
+        self.file_program = Some(derivative);
+        self.program_measured_lufs_milli = measured_lufs_milli;
+        if measured_lufs_milli.is_none() {
+            eprintln!(
+                "station media engine has no passing loudness measurement for the verified indexed-resume derivative: programme gain is 0 dB"
+            );
+        }
+        match self.take_program_at(media_offset_ms) {
+            Ok(()) => {
+                if let Some(previous) = parked {
+                    if let Err(error) = self.retire_file_program(&previous) {
+                        eprintln!(
+                            "station media engine could not retire the previous program branch: {error:?}"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let failed = self
+                    .file_program
+                    .take()
+                    .expect("derivative was installed before take");
+                self.file_program = parked;
+                self.video_program_pad = previous_video_pad;
+                self.audio_program_pad = previous_audio_pad;
+                self.program_measured_lufs_milli = previous_lufs;
+                Err(retirement_context(error, self.retire_file_program(&failed)))
+            }
+        }
+    }
+
     /// Installs and validates one file programme branch. The programme
     /// measurement is deliberately left alone here: this call owns the branch,
     /// not the gain. Clearing it up front would wipe the measurement of the
@@ -2311,56 +2375,68 @@ impl PersistentPlayout {
         if self.active_source()? == SourceRole::Program {
             return Err(EngineError::LoadRequiresFallback);
         }
-        station_media_assets::validate_media(media_path.as_ref())
-            .map_err(|error| EngineError::MediaRejected(format!("{error:?}")))?;
-        let program = install_file_program(
-            &self.pipeline,
-            media_path.as_ref(),
-            &self.video_selector,
-            &self.audio_selector,
-            self.output_profile.profile(),
-        )?;
-        for element in &program.elements {
-            if let Err(error) = element.set_state(gst::State::Paused) {
-                let retirement = remove_file_program(
-                    &self.pipeline,
-                    &self.video_selector,
-                    &self.audio_selector,
-                    &program,
-                );
-                return Err(retirement_context(
-                    EngineError::State(error.to_string()),
-                    retirement,
-                ));
-            }
-        }
-        if let Err(error) = wait_for_file_decode(&program, &self.pipeline, Duration::from_secs(5)) {
-            let retirement = remove_file_program(
-                &self.pipeline,
-                &self.video_selector,
-                &self.audio_selector,
-                &program,
-            );
-            return Err(retirement_context(error, retirement));
-        }
+        let program = self.install_validated_file_program(media_path.as_ref())?;
         self.video_program_pad = program.video_pad.clone();
         self.audio_program_pad = program.audio_pad.clone();
         if let Some(previous) = self.file_program.replace(program) {
             // The replacement is installed and validated, so the load itself
             // succeeded. A failed teardown must still be visible: the detached
             // branch is inert but its elements may not have reached NULL.
-            if let Err(error) = remove_file_program(
-                &self.pipeline,
-                &self.video_selector,
-                &self.audio_selector,
-                &previous,
-            ) {
+            if let Err(error) = self.retire_file_program(&previous) {
                 eprintln!(
                     "station media engine could not retire the previous program branch: {error:?}"
                 );
             }
         }
         Ok(())
+    }
+
+    /// Installs, prerolls and validates one file programme branch without
+    /// publishing it to the engine's programme slot. The caller owns the
+    /// returned branch and must either publish it via `file_program` or retire
+    /// it via `retire_file_program`. Programme measurement is not touched here:
+    /// publishing the gain is part of the caller's own transaction.
+    fn install_validated_file_program(
+        &self,
+        media_path: &Path,
+    ) -> Result<FileProgram, EngineError> {
+        station_media_assets::validate_media(media_path)
+            .map_err(|error| EngineError::MediaRejected(format!("{error:?}")))?;
+        let program = install_file_program(
+            &self.pipeline,
+            media_path,
+            &self.video_selector,
+            &self.audio_selector,
+            self.output_profile.profile(),
+        )?;
+        for element in &program.elements {
+            if let Err(error) = element.set_state(gst::State::Paused) {
+                return Err(retirement_context(
+                    EngineError::State(error.to_string()),
+                    self.retire_file_program(&program),
+                ));
+            }
+        }
+        if let Err(error) = wait_for_file_decode(&program, &self.pipeline, Duration::from_secs(5)) {
+            return Err(retirement_context(
+                error,
+                self.retire_file_program(&program),
+            ));
+        }
+        Ok(program)
+    }
+
+    /// Retires an installed file programme branch through the shared
+    /// `remove_file_program` teardown. Callers only ever retire a branch that
+    /// is no longer reachable from `file_program` / `video_program_pad` /
+    /// `audio_program_pad`.
+    fn retire_file_program(&self, program: &FileProgram) -> Result<(), EngineError> {
+        remove_file_program(
+            &self.pipeline,
+            &self.video_selector,
+            &self.audio_selector,
+            program,
+        )
     }
 
     fn start_prepared_program(&mut self, media_offset_ms: u64) -> Result<(), EngineError> {
@@ -3313,28 +3389,26 @@ fn install_file_program(
     // otherwise mark the shared egress terminal. Fence only EOS at both
     // dynamic file-pad boundaries; SEGMENT, FLUSH, CAPS, current timestamps,
     // all fallbacks/live, and encoding lifetime are preserved unchanged.
-    let _ = video_source_pad.add_probe(
-        gst::PadProbeType::EVENT_DOWNSTREAM,
-        |_, info| match info.data.as_ref() {
+    let _ = video_source_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        match info.data.as_ref() {
             Some(gst::PadProbeData::Event(event))
                 if matches!(event.view(), gst::EventView::Eos(_)) =>
             {
                 gst::PadProbeReturn::Drop
             }
             _ => gst::PadProbeReturn::Ok,
-        },
-    );
-    let _ = audio_source_pad.add_probe(
-        gst::PadProbeType::EVENT_DOWNSTREAM,
-        |_, info| match info.data.as_ref() {
+        }
+    });
+    let _ = audio_source_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        match info.data.as_ref() {
             Some(gst::PadProbeData::Event(event))
                 if matches!(event.view(), gst::EventView::Eos(_)) =>
             {
                 gst::PadProbeReturn::Drop
             }
             _ => gst::PadProbeReturn::Ok,
-        },
-    );
+        }
+    });
     let video_ready = Arc::new(AtomicBool::new(false));
     let audio_ready = Arc::new(AtomicBool::new(false));
     let video_sink = video_decode_queue

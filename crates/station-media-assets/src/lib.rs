@@ -1,3 +1,7 @@
+mod indexed_resume;
+
+pub use indexed_resume::{IndexedResumeArtifact, derive_indexed_resume, is_canonical_ts_path};
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 #[cfg(windows)]

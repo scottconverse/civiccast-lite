@@ -99,7 +99,7 @@ fn protocol_requires_the_scheduled_recording_capability_major() {
     // A worker that cannot enforce the independent bounded scheduled-recording
     // contract, or that loads assets without their stored loudness measurement,
     // must not participate in a mixed-version station.
-    assert_eq!(PROTOCOL_VERSION.major, 13);
+    assert_eq!(PROTOCOL_VERSION.major, 14);
 }
 
 fn fallback_tone() -> WorkerFallbackTone {
