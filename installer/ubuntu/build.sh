@@ -1,24 +1,42 @@
 #!/bin/sh
 # Package a native build with its matching, relocatable GStreamer 1.28.6 runtime.
 set -eu
-test "$#" = 5 || { echo "usage: build.sh BIN_DIR RUNTIME_TAR RUNTIME_SHA256 VERSION OUTPUT_DEB" >&2; exit 2; }
+test "$#" = 6 || { echo "usage: build.sh BIN_DIR RUNTIME_TAR RUNTIME_SHA256 VERSION SOURCE_COMMIT OUTPUT_DEB" >&2; exit 2; }
 test "$(uname -s)" = Linux
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$(realpath "$1")
 archive=$(realpath "$2")
 version=$4
-output=$(realpath -m "$5")
+commit=$5
+output=$(realpath -m "$6")
 printf '%s  %s\n' "$3" "$archive" | sha256sum --check --status
 dpkg --validate-version "$version"
+case "$commit" in ''|*[!0-9a-f]*) echo "SOURCE_COMMIT must be lowercase hex: $commit" >&2; exit 2;; esac
+test "${#commit}" -eq 40 || { echo "SOURCE_COMMIT must be a full 40-character commit: $commit" >&2; exit 2; }
+source_ref=${SOURCE_REF:-local}
+case "$source_ref" in ''|*[!A-Za-z0-9._/-]*) echo "SOURCE_REF contains unsupported characters: $source_ref" >&2; exit 2;; esac
+workflow_run=${BUILD_WORKFLOW_RUN:-local}
+case "$workflow_run" in ''|*[!0-9A-Za-z-]*) echo "BUILD_WORKFLOW_RUN contains unsupported characters: $workflow_run" >&2; exit 2;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root="$work/package"
 app="$root/usr/lib/civiccast-lab"
 media="$app/runtime/gstreamer"
+doc="$root/usr/share/doc/civiccast-lab"
 install -d "$root/DEBIAN" "$root/usr/lib/systemd/system" "$media"
-install -d "$root/usr/share/doc/civiccast-lab"
-install -m 0644 "$here/../../LICENSE" "$root/usr/share/doc/civiccast-lab/LICENSE"
-install -m 0644 "$here/../../THIRD-PARTY-NOTICES.md" "$root/usr/share/doc/civiccast-lab/THIRD-PARTY-NOTICES.md"
+install -d "$doc"
+install -m 0644 "$here/../../LICENSE" "$doc/LICENSE"
+install -m 0644 "$here/../../THIRD-PARTY-NOTICES.md" "$doc/THIRD-PARTY-NOTICES.md"
+cat > "$doc/BUILD-PROVENANCE.txt" <<EOF
+product: CivicCast Lite
+package_version: $version
+source_commit: $commit
+source_ref: $source_ref
+build_platform: Ubuntu 26.04 amd64
+build_timestamp_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+build_workflow_run: $workflow_run
+EOF
+test "$(sed -n 's/^source_commit: //p' "$doc/BUILD-PROVENANCE.txt")" = "$commit"
 tar -xf "$archive" -C "$media" --no-same-owner
 for exe in stationd channel-worker; do install -m 755 "$bin/$exe" "$app/$exe"; done
 export LD_LIBRARY_PATH="$media/lib"

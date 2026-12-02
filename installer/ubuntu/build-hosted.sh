@@ -21,7 +21,16 @@ case $OUTDIR in
     *) fail "output dir must be absolute: $OUTDIR" ;;
 esac
 
-pkgname="CivicCast-Lite-$VERSION-ubuntu26-amd64.deb"
+COMMIT=${SOURCE_COMMIT:-${GITHUB_SHA:-}}
+case $COMMIT in
+    *[!0-9a-f]*) fail "SOURCE_COMMIT must be lowercase hex: $COMMIT" ;;
+esac
+[ "${#COMMIT}" -eq 40 ] || fail "SOURCE_COMMIT must be a full 40-character commit: $COMMIT"
+export SOURCE_COMMIT="$COMMIT"
+export SOURCE_REF="${SOURCE_REF:-${GITHUB_REF:-local}}"
+export BUILD_WORKFLOW_RUN="${BUILD_WORKFLOW_RUN:-${GITHUB_RUN_ID:-local}}"
+
+pkgname="CivicCast-Lite-$VERSION-ubuntu26-amd64-${COMMIT%"${COMMIT#?????????}"}.deb"
 for f in "$OUTDIR/SHA256SUMS.txt" "$OUTDIR/$pkgname"; do
     if [ -e "$f" ] || [ -L "$f" ]; then
         fail "output destination already exists: $f"
@@ -82,7 +91,8 @@ meson setup "$build/core-build" "$build/gstreamer-1.28.6" \
 ninja -C "$build/core-build" -j3
 DESTDIR="$build/core-stage" meson install -C "$build/core-build"
 
-export CARGO_PROFILE_DEV_DEBUG=0
+# The shipped package uses Cargo's release profile. The default profile shipped 0.1.0.15
+# with a 223 MB stationd and a 101 MB channel-worker.
 export CARGO_INCREMENTAL=0
 
 for plugin in audiofx closedcaption; do
@@ -91,31 +101,30 @@ for plugin in audiofx closedcaption; do
     for manifest in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"gst-plugin-$plugin-0.15.4/Cargo.toml"; do
         [ -f "$manifest" ] || continue
         CARGO_TARGET_DIR="$build/plugins" \
-            cargo +1.100.0 build --locked -j 3 --manifest-path "$manifest"
+            cargo +1.100.0 build --locked --release -j 3 --manifest-path "$manifest"
         found=1
         break
     done
     [ -n "$found" ] || fail "no lockfile for gst-plugin-$plugin-0.15.4"
 done
 
-unset CARGO_PROFILE_DEV_DEBUG
-
 sh installer/ubuntu/runtime.sh \
     "$build/core-stage/usr" \
-    "$build/plugins/debug" \
+    "$build/plugins/release" \
     "$build/runtime.tar" \
     "$build/gstreamer-1.28.6/COPYING"
 
 CARGO_TARGET_DIR="$build/target" \
-    cargo +1.100.0 build --locked -j 3 -p stationd -p channel-worker
+    cargo +1.100.0 build --locked --release -j 3 -p stationd -p channel-worker
 
 runtime_sha=$(sha256sum "$build/runtime.tar" | cut -d ' ' -f 1)
 
 sh installer/ubuntu/build.sh \
-    "$build/target/debug" \
+    "$build/target/release" \
     "$build/runtime.tar" \
     "$runtime_sha" \
     "$VERSION" \
+    "$COMMIT" \
     "$build/$pkgname"
 
 test -f "$build/$pkgname" || fail "installer not produced"
@@ -127,6 +136,15 @@ dpkg-deb --contents "$build/$pkgname" >/dev/null || fail "invalid deb contents"
 pkgver=$(dpkg-deb -f "$build/$pkgname" Version)
 [ "$pkgver" = "$VERSION" ] \
     || fail "installer version $pkgver does not match $VERSION"
+
+provenance="$build/BUILD-PROVENANCE.txt"
+dpkg-deb --fsys-tarfile "$build/$pkgname" \
+    | tar -xO ./usr/share/doc/civiccast-lab/BUILD-PROVENANCE.txt > "$provenance" \
+    || fail "package has no BUILD-PROVENANCE.txt"
+[ "$(sed -n 's/^source_commit: //p' "$provenance")" = "$COMMIT" ] \
+    || fail "package provenance does not record $COMMIT"
+[ "$(sed -n 's/^package_version: //p' "$provenance")" = "$VERSION" ] \
+    || fail "package provenance does not record version $VERSION"
 
 mkdir -p "$OUTDIR"
 OUTDIR=$(CDPATH= cd -- "$OUTDIR" && pwd)
