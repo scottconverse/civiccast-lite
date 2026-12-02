@@ -205,7 +205,9 @@ jobs:
       # artifact carries a measurement rather than an inherited claim. The focused
       # test asserts first picture within 500 ms of a take and no arrival delay
       # beyond the pipeline's own timeline gap; it prints a TAKEPROBE line for the
-      # take and another for the return, which are kept next to the package.
+      # take and another for the return, which are kept next to the package. The
+      # artifact upload below runs even if this step fails, so the package that was
+      # built is still available when its timing gate does not hold.
       - name: Prove decoded take and return timing at the release profile
         if: ${{ inputs.run_installed_checks }}
         shell: bash
@@ -213,6 +215,8 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: |
           set -euo pipefail
+          # The fixture generator draws its frame-ramp clip with ffmpeg.
+          sudo apt-get install -y --no-install-recommends ffmpeg
           artifacts_dir="${RUNNER_TEMP:?RUNNER_TEMP is required}/civiccast-installers"
           test -d "$artifacts_dir"
           log="${RUNNER_TEMP}/take-return-timing.log"
@@ -234,6 +238,7 @@ jobs:
           printf 'github_sha=%s\npackage_version=%s\n' "$GITHUB_SHA" "$PACKAGE_VERSION" >> "$RUNNER_TEMP/civiccast-installers/source-provenance.txt"
 
       - name: Upload Ubuntu installer artifacts
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: civiccast-lite-ubuntu26-amd64
