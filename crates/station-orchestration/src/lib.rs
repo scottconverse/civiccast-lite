@@ -117,6 +117,7 @@ const HEARTBEAT_INTERVAL_MS: i64 = 5_000;
 const MINIMUM_WORKER_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 const MEDIA_LOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const MEDIA_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const INDEXED_RESUME_UNAVAILABLE_CODE: &str = "indexed_resume_unavailable";
 const CG_EXPIRER_OPERATOR_ID: &str = "stationd-cg-expirer";
 const CG_SYNC_INTERVAL_MS: i64 = 1_000;
 const MAX_CAPTION_CUES_PER_TICK: usize = 64;
@@ -318,6 +319,41 @@ fn ambiguous_worker_command_failure(
         operation: operation.into(),
         cause: cause.into(),
         termination_failure,
+    }
+}
+
+fn is_canonical_ts_media_path(media_path: &str) -> bool {
+    Path::new(media_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ts"))
+}
+
+fn indexed_resume_required(media_path: &str, media_offset_ms: u64) -> bool {
+    media_offset_ms > 0 && is_canonical_ts_media_path(media_path)
+}
+
+fn indexed_resume_authority_missing(
+    media_path: &str,
+    media_offset_ms: u64,
+    authority_present: bool,
+) -> bool {
+    indexed_resume_required(media_path, media_offset_ms) && !authority_present
+}
+
+fn indexed_resume_unavailable_message<'a>(
+    event: &'a WorkerEvent,
+    expected_command_id: &str,
+) -> Option<&'a str> {
+    match event {
+        WorkerEvent::CommandRejected {
+            command_id,
+            code,
+            message,
+        } if command_id == expected_command_id && code == INDEXED_RESUME_UNAVAILABLE_CODE => {
+            Some(message)
+        }
+        _ => None,
     }
 }
 
@@ -1011,6 +1047,8 @@ fn worker_headend_contract(
 struct LiveControlState {
     session_id: String,
     arm_token: Option<LiveArmToken>,
+    program_report_id: Option<String>,
+    program_asset_id: Option<String>,
 }
 
 struct LiveRunOutcome {
@@ -1022,6 +1060,27 @@ struct LiveHandbackPlan {
     target: LiveReturnTarget,
     active_report: Option<(String, DispatchStatus)>,
     expired_acknowledged_reports: Vec<String>,
+    detail: String,
+    defer_transition: bool,
+}
+
+enum LiveHandbackPreparation {
+    Ready(LiveHandbackPlan),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedIndexedResume {
+    report_id: String,
+    asset_id: String,
+    media_path: String,
+    sha256: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexedResumeDeferral {
+    report_id: String,
     detail: String,
 }
 
@@ -1434,6 +1493,9 @@ pub struct ChannelController {
     channel_id: String,
     command_timeout: Duration,
     loaded_report_id: Option<String>,
+    prepared_indexed_resume: Option<PreparedIndexedResume>,
+    indexed_resume_deferral: Option<IndexedResumeDeferral>,
+    indexed_resume_pending_poll: Option<(String, std::time::Instant)>,
     on_air_asset_id: Option<String>,
     runtime_state: ChannelRuntimeState,
     state_started_at_unix_ms: i64,
@@ -1537,6 +1599,9 @@ impl ChannelController {
             channel_id: channel.channel_id.clone(),
             command_timeout: timeout,
             loaded_report_id: None,
+            prepared_indexed_resume: None,
+            indexed_resume_deferral: None,
+            indexed_resume_pending_poll: None,
             on_air_asset_id: None,
             runtime_state: ChannelRuntimeState::HealthyFallback,
             state_started_at_unix_ms: started_at_unix_ms,
@@ -3321,12 +3386,14 @@ impl ChannelController {
         self.live_control = Some(LiveControlState {
             session_id: session.session_id.clone(),
             arm_token: Some(arm_token),
+            program_report_id: None,
+            program_asset_id: None,
         });
         Ok(())
     }
 
     fn retire_missed_dispatches(
-        &self,
+        &mut self,
         store: &StationStore,
         now_unix_ms: i64,
     ) -> Result<Option<DispatchTransition>, OrchestrationError> {
@@ -3339,6 +3406,10 @@ impl ChannelController {
                 .item
                 .window_at(now_unix_ms)
                 .map_err(|error| OrchestrationError::Storage(format!("{error:?}")))?;
+            if window == ScheduleWindow::Ended {
+                self.clear_indexed_resume_deferral(&job.report.report_id);
+                self.clear_prepared_indexed_resume(&job.report.report_id);
+            }
             if window == ScheduleWindow::Ended
                 && matches!(
                     job.report.dispatch_status,
@@ -3351,6 +3422,7 @@ impl ChannelController {
                     job.report.dispatch_status,
                     DispatchStatus::Missed,
                 )?;
+                self.clear_indexed_resume_deferral(&job.report.report_id);
                 first.get_or_insert(DispatchTransition::Missed {
                     report_id: job.report.report_id,
                 });
@@ -3359,12 +3431,241 @@ impl ChannelController {
         Ok(first)
     }
 
+    fn clear_indexed_resume_deferral(&mut self, report_id: &str) {
+        if self
+            .indexed_resume_deferral
+            .as_ref()
+            .is_some_and(|deferral| deferral.report_id == report_id)
+        {
+            self.indexed_resume_deferral = None;
+        }
+    }
+
+    fn clear_prepared_indexed_resume(&mut self, report_id: &str) {
+        if self
+            .prepared_indexed_resume
+            .as_ref()
+            .is_some_and(|preparation| preparation.report_id == report_id)
+        {
+            self.prepared_indexed_resume = None;
+        }
+    }
+
+    fn note_indexed_resume_unavailable(
+        &mut self,
+        report_id: &str,
+        asset_id: &str,
+        media_offset_ms: u64,
+        worker_message: &str,
+    ) {
+        self.clear_prepared_indexed_resume(report_id);
+        if self
+            .indexed_resume_pending_poll
+            .as_ref()
+            .is_some_and(|(pending_report_id, _)| pending_report_id == report_id)
+        {
+            self.indexed_resume_pending_poll = None;
+        }
+        let worker_message = worker_message.trim();
+        let detail = if worker_message.is_empty() {
+            format!(
+                "Indexed resume is unavailable for report {report_id} asset {asset_id} at {media_offset_ms} ms. Retaining the current healthy output and dispatch state until bounded off-air preparation succeeds or the schedule window ends."
+            )
+        } else {
+            format!(
+                "Indexed resume is unavailable for report {report_id} asset {asset_id} at {media_offset_ms} ms ({worker_message}). Retaining the current healthy output and dispatch state until bounded off-air preparation succeeds or the schedule window ends."
+            )
+        };
+        self.indexed_resume_deferral = Some(IndexedResumeDeferral {
+            report_id: report_id.into(),
+            detail,
+        });
+    }
+
+    fn live_handback_reuses_existing_branch(&self, job: &DispatchJob) -> bool {
+        self.live_control.as_ref().is_some_and(|control| {
+            control.program_report_id.as_deref() == Some(job.report.report_id.as_str())
+                && control.program_asset_id.as_deref() == Some(job.asset.asset_id.as_str())
+                && self.loaded_report_id.as_deref() == Some(job.report.report_id.as_str())
+        })
+    }
+
+    fn ensure_indexed_resume_ready(
+        &mut self,
+        store: &StationStore,
+        job: &DispatchJob,
+        media_offset_ms: u64,
+    ) -> Result<bool, OrchestrationError> {
+        if !indexed_resume_required(&job.asset.media_path, media_offset_ms) {
+            self.clear_indexed_resume_deferral(&job.report.report_id);
+            return Ok(true);
+        }
+        let authority = match store.read_indexed_resume(&job.asset.asset_id) {
+            Ok(authority) => authority,
+            Err(message) => {
+                let _ = store.request_indexed_resume_repair(&job.asset.asset_id, "");
+                self.note_indexed_resume_unavailable(
+                    &job.report.report_id,
+                    &job.asset.asset_id,
+                    media_offset_ms,
+                    &format!("published indexed-resume authority could not be read: {message}"),
+                );
+                return Ok(false);
+            }
+        };
+        if indexed_resume_authority_missing(
+            &job.asset.media_path,
+            media_offset_ms,
+            authority.is_some(),
+        ) {
+            self.note_indexed_resume_unavailable(
+                &job.report.report_id,
+                &job.asset.asset_id,
+                media_offset_ms,
+                "no published indexed-resume authority is available",
+            );
+            return Ok(false);
+        }
+        let Some(authority) = authority else {
+            unreachable!("required indexed-resume authority was checked above");
+        };
+        if authority.asset_id != job.asset.asset_id {
+            self.note_indexed_resume_unavailable(
+                &job.report.report_id,
+                &job.asset.asset_id,
+                media_offset_ms,
+                "published indexed-resume authority names a different asset",
+            );
+            return Ok(false);
+        }
+        let preparation = PreparedIndexedResume {
+            report_id: job.report.report_id.clone(),
+            asset_id: authority.asset_id.clone(),
+            media_path: authority.media_path.clone(),
+            sha256: authority.sha256.clone(),
+            size_bytes: authority.size_bytes,
+        };
+        if self.prepared_indexed_resume.as_ref() == Some(&preparation) {
+            self.indexed_resume_pending_poll = None;
+            self.clear_indexed_resume_deferral(&job.report.report_id);
+            return Ok(true);
+        }
+        if self
+            .indexed_resume_pending_poll
+            .as_ref()
+            .is_some_and(|(report_id, deadline)| {
+                report_id == &job.report.report_id && std::time::Instant::now() < *deadline
+            })
+        {
+            // Throttle the autonomous digest poll to one PrepareIndexedResume
+            // round-trip per poll window while the worker is preparing
+            // off-air. This preserves liveness heartbeats (they run elsewhere
+            // every 5 s) and skips only the current reconcile tick.
+            return Ok(false);
+        }
+        let command_id = format!("prepare-indexed-resume-{}", job.report.report_id);
+        let event = self
+            .supervisor
+            .command(
+                &command_id,
+                ChannelCommand::PrepareIndexedResume {
+                    asset_id: authority.asset_id,
+                    media_path: authority.media_path,
+                    sha256: authority.sha256,
+                    size_bytes: authority.size_bytes,
+                },
+                self.command_timeout,
+            )
+            .map_err(OrchestrationError::Worker)?;
+        if matches!(event.event, WorkerEvent::AssetLoaded { ref asset_id } if asset_id == &job.asset.asset_id)
+        {
+            self.prepared_indexed_resume = Some(preparation);
+            self.indexed_resume_pending_poll = None;
+            self.clear_indexed_resume_deferral(&job.report.report_id);
+            // Same-tick deferral rationale as before: the cached
+            // prepared_indexed_resume match on the next tick will let the
+            // take proceed with a fresh media_offset_ms.
+            return Ok(false);
+        }
+        if let WorkerEvent::IndexedResumePreparationPending { ref asset_id } = event.event {
+            if asset_id == &job.asset.asset_id {
+                let was_pending = self
+                    .indexed_resume_pending_poll
+                    .as_ref()
+                    .is_some_and(|(report_id, _)| report_id == &job.report.report_id);
+                self.indexed_resume_pending_poll = Some((
+                    job.report.report_id.clone(),
+                    std::time::Instant::now() + Duration::from_millis(250),
+                ));
+                if !was_pending {
+                    // Concise autonomous preparation evidence, written once
+                    // per pending session so downstream logs do not churn.
+                    self.indexed_resume_deferral = Some(IndexedResumeDeferral {
+                        report_id: job.report.report_id.clone(),
+                        detail: format!(
+                            "Autonomous indexed-resume preparation is pending for report {} asset {} at {} ms; worker is building the digest off-air and PrepareIndexedResume polling is throttled to 250 ms.",
+                            job.report.report_id, job.asset.asset_id, media_offset_ms,
+                        ),
+                    });
+                }
+                // Defer this reconcile tick without error, restart, or any
+                // caption / output expectation change. Current healthy output
+                // remains untouched.
+                return Ok(false);
+            }
+        }
+        if let Some(message) = indexed_resume_unavailable_message(&event.event, &command_id) {
+            let _ = store.request_indexed_resume_repair(&job.asset.asset_id, &preparation.sha256);
+            self.note_indexed_resume_unavailable(
+                &job.report.report_id,
+                &job.asset.asset_id,
+                media_offset_ms,
+                message,
+            );
+            return Ok(false);
+        }
+        self.advance(
+            store,
+            &job.report.report_id,
+            job.report.dispatch_status,
+            DispatchStatus::Error,
+        )?;
+        Err(OrchestrationError::UnexpectedWorkerEvent)
+    }
+
     fn load_dispatch_job(
         &mut self,
         store: &StationStore,
         job: &DispatchJob,
     ) -> Result<DispatchStatus, OrchestrationError> {
         if self.loaded_report_id.as_deref() != Some(job.report.report_id.as_str()) {
+            if self
+                .prepared_indexed_resume
+                .as_ref()
+                .is_some_and(|preparation| preparation.report_id != job.report.report_id)
+            {
+                self.prepared_indexed_resume = None;
+            }
+            if self
+                .indexed_resume_deferral
+                .as_ref()
+                .is_some_and(|deferral| deferral.report_id != job.report.report_id)
+            {
+                self.indexed_resume_deferral = None;
+            }
+            if self
+                .indexed_resume_pending_poll
+                .as_ref()
+                .is_some_and(|(report_id, _)| report_id != &job.report.report_id)
+            {
+                self.indexed_resume_pending_poll = None;
+            }
+            // The worker needs the stored measurement, not a level this side
+            // invents: a failed or absent gate passes as `None` and plays at
+            // 0 dB.
+            let measured_lufs_milli = store
+                .read_playout_loudness(&job.asset.asset_id)
+                .map_err(OrchestrationError::Storage)?;
             let event = self
                 .supervisor
                 .command(
@@ -3372,6 +3673,7 @@ impl ChannelController {
                     ChannelCommand::LoadAsset {
                         asset_id: job.asset.asset_id.clone(),
                         media_path: job.asset.media_path.clone(),
+                        measured_lufs_milli,
                     },
                     self.command_timeout.max(MEDIA_LOAD_TIMEOUT),
                 )
@@ -3405,7 +3707,7 @@ impl ChannelController {
         &mut self,
         store: &StationStore,
         now_unix_ms: i64,
-    ) -> Result<LiveHandbackPlan, OrchestrationError> {
+    ) -> Result<LiveHandbackPreparation, OrchestrationError> {
         let preparation_started = Instant::now();
         let mut expired_acknowledged_reports = Vec::new();
         for _ in 0..16 {
@@ -3439,15 +3741,15 @@ impl ChannelController {
                 }
             }
             let Some((job, _)) = active else {
-                return Ok(LiveHandbackPlan {
+                return Ok(LiveHandbackPreparation::Ready(LiveHandbackPlan {
                     target: LiveReturnTarget::Fallback,
                     active_report: None,
                     expired_acknowledged_reports,
                     detail: "Returned to healthy fallback because no committed schedule window was active."
                         .into(),
-                });
+                    defer_transition: false,
+                }));
             };
-            let dispatch_status = self.load_dispatch_job(store, &job)?;
             let elapsed_ms =
                 i64::try_from(preparation_started.elapsed().as_millis()).unwrap_or(i64::MAX);
             let switch_now = now_unix_ms.saturating_add(elapsed_ms);
@@ -3457,7 +3759,16 @@ impl ChannelController {
                 .map_err(|error| OrchestrationError::Storage(format!("{error:?}")))?
             {
                 ScheduleWindow::Active { media_offset_ms } => {
-                    return Ok(LiveHandbackPlan {
+                    let reuses_existing_branch = self.live_handback_reuses_existing_branch(&job);
+                    let requires_indexed_resume =
+                        indexed_resume_required(&job.asset.media_path, media_offset_ms);
+                    let dispatch_status = self.load_dispatch_job(store, &job)?;
+                    if !reuses_existing_branch
+                        && !self.ensure_indexed_resume_ready(store, &job, media_offset_ms)?
+                    {
+                        return Ok(LiveHandbackPreparation::Unavailable);
+                    }
+                    return Ok(LiveHandbackPreparation::Ready(LiveHandbackPlan {
                         target: LiveReturnTarget::Program {
                             asset_id: job.asset.asset_id.clone(),
                             media_offset_ms,
@@ -3468,7 +3779,8 @@ impl ChannelController {
                             "Returned to scheduled asset {} at media offset {} ms.",
                             job.asset.asset_id, media_offset_ms
                         ),
-                    });
+                        defer_transition: requires_indexed_resume && !reuses_existing_branch,
+                    }));
                 }
                 ScheduleWindow::Ended => continue,
                 ScheduleWindow::Future => {
@@ -3612,8 +3924,14 @@ impl ChannelController {
                 ) {
                     return Err(OrchestrationError::UnexpectedWorkerEvent);
                 }
+                let prior_report_id = self.loaded_report_id.clone();
+                let prior_asset_id = self.on_air_asset_id.clone();
                 if let Some(control) = self.live_control.as_mut() {
                     control.arm_token = None;
+                    if prior_asset_id.is_some() {
+                        control.program_report_id = prior_report_id;
+                        control.program_asset_id = prior_asset_id;
+                    }
                 }
                 store
                     .transition_takeover(
@@ -3669,26 +3987,51 @@ impl ChannelController {
                         "The return request has no matching on-air worker authority.".into(),
                     ));
                 }
-                let returning = store
-                    .transition_takeover(
-                        &session.session_id,
-                        TakeoverState::ReturnRequested,
-                        TakeoverState::Returning,
-                        now_unix_ms,
-                        None,
-                        "stationd-live-controller",
-                        session.authority_revision,
-                    )
-                    .map_err(OrchestrationError::Storage)?;
-                let handback = self.prepare_live_handback(store, now_unix_ms)?;
-                self.clear_caption_cues_before_source_transition(&format!(
-                    "live-return-{}",
-                    session.session_id
-                ))?;
+                let handback = match self.prepare_live_handback(store, now_unix_ms)? {
+                    LiveHandbackPreparation::Ready(handback) => handback,
+                    LiveHandbackPreparation::Unavailable => {
+                        return Ok(LiveRunOutcome {
+                            block_schedule: true,
+                            transition: None,
+                        });
+                    }
+                };
+                let deferred_indexed_resume = if handback.defer_transition {
+                    match (&handback.active_report, &handback.target) {
+                        (
+                            Some((report_id, _)),
+                            LiveReturnTarget::Program {
+                                asset_id,
+                                media_offset_ms,
+                            },
+                        ) => Some((report_id.clone(), asset_id.clone(), *media_offset_ms)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let command_id = format!("live-return-{}", session.session_id);
+                let mut returning = None;
+                if !handback.defer_transition {
+                    returning = Some(
+                        store
+                            .transition_takeover(
+                                &session.session_id,
+                                TakeoverState::ReturnRequested,
+                                TakeoverState::Returning,
+                                now_unix_ms,
+                                None,
+                                "stationd-live-controller",
+                                session.authority_revision,
+                            )
+                            .map_err(OrchestrationError::Storage)?,
+                    );
+                }
+                self.clear_caption_cues_before_source_transition(&command_id)?;
                 let response = self
                     .supervisor
                     .command(
-                        &format!("live-return-{}", session.session_id),
+                        &command_id,
                         ChannelCommand::ReturnFromLive {
                             session_id: session.session_id.clone(),
                             target: handback.target.clone(),
@@ -3724,8 +4067,40 @@ impl ChannelController {
                     _ => false,
                 };
                 if !confirmed {
+                    if let Some(message) =
+                        indexed_resume_unavailable_message(&response.event, &command_id)
+                    {
+                        if let Some((report_id, asset_id, media_offset_ms)) =
+                            deferred_indexed_resume
+                        {
+                            self.note_indexed_resume_unavailable(
+                                &report_id,
+                                &asset_id,
+                                media_offset_ms,
+                                message,
+                            );
+                        }
+                        return Ok(LiveRunOutcome {
+                            block_schedule: true,
+                            transition: None,
+                        });
+                    }
                     return Err(OrchestrationError::UnexpectedWorkerEvent);
                 }
+                let returning = match returning {
+                    Some(returning) => returning,
+                    None => store
+                        .transition_takeover(
+                            &session.session_id,
+                            TakeoverState::ReturnRequested,
+                            TakeoverState::Returning,
+                            now_unix_ms,
+                            None,
+                            "stationd-live-controller",
+                            session.authority_revision,
+                        )
+                        .map_err(OrchestrationError::Storage)?,
+                };
                 for report_id in &handback.expired_acknowledged_reports {
                     self.advance(
                         store,
@@ -4705,16 +5080,24 @@ impl ChannelController {
             return Ok(Some(DispatchTransition::Loaded { report_id }));
         }
         let transition = match (job.report.dispatch_status, job_window) {
-            (DispatchStatus::Pending, ScheduleWindow::Future | ScheduleWindow::Active { .. }) => {
+            (DispatchStatus::Pending, ScheduleWindow::Future) => {
+                self.load_dispatch_job(&store, &job)?;
+                Some(DispatchTransition::Loaded { report_id })
+            }
+            (DispatchStatus::Pending, ScheduleWindow::Active { .. }) => {
                 self.load_dispatch_job(&store, &job)?;
                 Some(DispatchTransition::Loaded { report_id })
             }
             (DispatchStatus::Queued, ScheduleWindow::Active { media_offset_ms }) => {
-                self.clear_caption_cues_before_source_transition(&format!("take-{report_id}"))?;
+                if !self.ensure_indexed_resume_ready(&store, &job, media_offset_ms)? {
+                    return Ok(live_transition.or(missed_transition));
+                }
+                let command_id = format!("take-{report_id}");
+                self.clear_caption_cues_before_source_transition(&command_id)?;
                 let event = self
                     .supervisor
                     .command(
-                        &format!("take-{report_id}"),
+                        &command_id,
                         ChannelCommand::TakeScheduledAsset {
                             report_id: report_id.clone(),
                             schedule_item_id: job.report.schedule_item_id.clone(),
@@ -4735,10 +5118,33 @@ impl ChannelController {
                     actual_on_air_at_unix_ms,
                 } = &event.event
                 else {
+                    if let Some(message) =
+                        indexed_resume_unavailable_message(&event.event, &command_id)
+                    {
+                        // Worker rejected a scheduled take for a matching
+                        // indexed-resume reason: the cached preparation is no
+                        // longer authoritative. Drop it so the next tick
+                        // re-prepares cleanly, while preserving the current
+                        // worker and output (no forced termination).
+                        self.prepared_indexed_resume = None;
+                        self.note_indexed_resume_unavailable(
+                            &report_id,
+                            &job.asset.asset_id,
+                            media_offset_ms,
+                            message,
+                        );
+                        return Ok(live_transition.or(missed_transition));
+                    }
                     self.supervisor
                         .force_terminate()
                         .map_err(OrchestrationError::Worker)?;
-                    return self.reject_worker_event(&store, &report_id, DispatchStatus::Queued);
+                    return self.reject_worker_event(
+                        &store,
+                        &report_id,
+                        DispatchStatus::Queued,
+                        &command_id,
+                        &event.event,
+                    );
                 };
                 if confirmed_report_id != &report_id
                     || schedule_item_id != &job.report.schedule_item_id
@@ -4787,10 +5193,11 @@ impl ChannelController {
                     }
                 };
                 if apply_outcome == ScheduledTakeApplyOutcome::AppliedHistorical {
+                    let command_id = format!("complete-historical-{report_id}");
                     let event = self
                         .supervisor
                         .command(
-                            &format!("complete-historical-{report_id}"),
+                            &command_id,
                             ChannelCommand::ReturnToSchedule,
                             self.command_timeout.max(MEDIA_TEARDOWN_TIMEOUT),
                         )
@@ -4802,6 +5209,8 @@ impl ChannelController {
                             &store,
                             &report_id,
                             DispatchStatus::Acknowledged,
+                            &command_id,
+                            &event.event,
                         );
                     }
                     self.advance(
@@ -4822,13 +5231,15 @@ impl ChannelController {
             (DispatchStatus::Acknowledged, ScheduleWindow::Active { media_offset_ms })
                 if self.on_air_asset_id.as_deref() != Some(job.asset.asset_id.as_str()) =>
             {
-                self.clear_caption_cues_before_source_transition(&format!(
-                    "reconcile-take-{report_id}"
-                ))?;
+                if !self.ensure_indexed_resume_ready(&store, &job, media_offset_ms)? {
+                    return Ok(live_transition.or(missed_transition));
+                }
+                let command_id = format!("reconcile-take-{report_id}");
+                self.clear_caption_cues_before_source_transition(&command_id)?;
                 let event = self
                     .supervisor
                     .command(
-                        &format!("reconcile-take-{report_id}"),
+                        &command_id,
                         ChannelCommand::TakeAsset {
                             asset_id: job.asset.asset_id.clone(),
                             media_offset_ms,
@@ -4843,6 +5254,8 @@ impl ChannelController {
                         &store,
                         &report_id,
                         DispatchStatus::Acknowledged,
+                        &command_id,
+                        &event.event,
                     );
                 }
                 self.dispatch_due_caption_cues(&store, &job, media_offset_ms)?;
@@ -4854,11 +5267,12 @@ impl ChannelController {
                 None
             }
             (DispatchStatus::Acknowledged, ScheduleWindow::Ended) => {
-                self.clear_caption_cues_before_source_transition(&format!("complete-{report_id}"))?;
+                let command_id = format!("complete-{report_id}");
+                self.clear_caption_cues_before_source_transition(&command_id)?;
                 let event = self
                     .supervisor
                     .command(
-                        &format!("complete-{report_id}"),
+                        &command_id,
                         ChannelCommand::ReturnToSchedule,
                         self.command_timeout.max(MEDIA_TEARDOWN_TIMEOUT),
                     )
@@ -4870,6 +5284,8 @@ impl ChannelController {
                         &store,
                         &report_id,
                         DispatchStatus::Acknowledged,
+                        &command_id,
+                        &event.event,
                     );
                 }
                 self.advance(
@@ -5010,7 +5426,11 @@ impl ChannelController {
             on_air_asset_id: self.on_air_asset_id.clone(),
             state_started_at_unix_ms: self.state_started_at_unix_ms,
             heartbeat_at_unix_ms: now_unix_ms,
-            detail: self.caption_dispatch_detail.clone(),
+            detail: self
+                .indexed_resume_deferral
+                .as_ref()
+                .map(|deferral| deferral.detail.clone())
+                .or_else(|| self.caption_dispatch_detail.clone()),
         }
     }
 
@@ -5056,11 +5476,24 @@ impl ChannelController {
     }
 
     fn reject_worker_event(
-        &self,
+        &mut self,
         store: &StationStore,
         report_id: &str,
         expected: DispatchStatus,
+        expected_command_id: &str,
+        event: &WorkerEvent,
     ) -> Result<Option<DispatchTransition>, OrchestrationError> {
+        if let Some(message) = indexed_resume_unavailable_message(event, expected_command_id) {
+            self.clear_prepared_indexed_resume(report_id);
+            let detail = format!(
+                "Indexed resume is unavailable while reconciling report {report_id} ({message}). Retaining the current healthy output and dispatch state until bounded off-air preparation succeeds or the schedule window ends."
+            );
+            self.indexed_resume_deferral = Some(IndexedResumeDeferral {
+                report_id: report_id.into(),
+                detail,
+            });
+            return Ok(None);
+        }
         self.advance(store, report_id, expected, DispatchStatus::Error)?;
         Err(OrchestrationError::UnexpectedWorkerEvent)
     }
@@ -5287,7 +5720,7 @@ where
                     Ok(controller) => controller,
                     Err(error) => {
                         fail_active_takeover(&store, &channel.channel_id, now, &error)?;
-                        record_channel_failure(&store, &channel.channel_id, now, &error)?;
+                        record_channel_failure(&store, &channel.channel_id, now, &error, None)?;
                         let attempts = restart_attempts
                             .entry(channel.channel_id.clone())
                             .or_default();
@@ -5343,15 +5776,34 @@ where
                         controller.mark_heartbeat(observed_at);
                     }
                 }
-                Err(error) => {
+                Err(mut error) => {
+                    if matches!(&error, OrchestrationError::Worker(SupervisorError::Ipc(_)))
+                        && let Err(SupervisorError::ProcessExit(code)) =
+                            controller.supervisor.ensure_running()
+                    {
+                        error = OrchestrationError::Worker(SupervisorError::ProcessExit(code));
+                    }
                     // Stop uncertain output before any recovery bookkeeping can
-                    // block on the same database that caused the failure.
-                    controller
-                        .supervisor
-                        .force_terminate()
-                        .map_err(OrchestrationError::Worker)?;
+                    // block on the same database that caused the failure. Never
+                    // attribute an exit produced by this teardown to the root error.
+                    let termination_error = controller.supervisor.force_terminate().err();
+                    if let Some(termination_error) = termination_error {
+                        let evidence_result = record_channel_failure(
+                            &store,
+                            channel_id,
+                            dispatch_now,
+                            &error,
+                            Some(&termination_error),
+                        );
+                        if evidence_result.is_err() {
+                            eprintln!(
+                                "station-orchestration: failed to persist channel failure evidence after teardown failure; teardown=force_terminate_failed; persistence=storage"
+                            );
+                        }
+                        return Err(OrchestrationError::Worker(termination_error));
+                    }
                     fail_active_takeover(&store, channel_id, dispatch_now, &error)?;
-                    record_channel_failure(&store, channel_id, dispatch_now, &error)?;
+                    record_channel_failure(&store, channel_id, dispatch_now, &error, None)?;
                     let attempts = restart_attempts.entry(channel_id.clone()).or_default();
                     *attempts = attempts.saturating_add(1);
                     restart_after.insert(
@@ -5541,8 +5993,12 @@ fn record_channel_failure(
     channel_id: &str,
     observed_at_unix_ms: i64,
     error: &OrchestrationError,
+    teardown_error: Option<&SupervisorError>,
 ) -> Result<(), OrchestrationError> {
-    let detail = operator_failure_detail(error);
+    let mut detail = operator_failure_detail(error);
+    if teardown_error.is_some() {
+        detail.push_str(" Teardown also failed; the worker stop could not be confirmed.");
+    }
     let state_started_at_unix_ms = store
         .read_channel_runtime(channel_id)
         .map_err(OrchestrationError::Storage)?
@@ -5792,10 +6248,12 @@ mod tests {
         OutputExpectation, PublishedRecordingAsset, ReadyRecordingCapture,
         RecordingFinalizationTask, caption_capture_timing, caption_miss_reason_for_attempt_failure,
         capture_duration_for_sample, cleanup_orphan_output_proof_artifacts, due_caption_cues,
-        expire_due_bulletins, generate_live_arm_token, hash_capture, is_abort_confirmation,
-        lease_renewal_due, managed_cg_image_root, observe_asrun_projection_alert_failure,
-        observe_caption_cue_misses, on_air_source_started_at, promote_caption_proof_artifact,
-        proof_artifact_path, proof_bindings_match, ready_duration_is_bounded,
+        expire_due_bulletins, generate_live_arm_token, hash_capture,
+        indexed_resume_authority_missing, indexed_resume_required,
+        indexed_resume_unavailable_message, is_abort_confirmation, lease_renewal_due,
+        managed_cg_image_root, observe_asrun_projection_alert_failure, observe_caption_cue_misses,
+        on_air_source_started_at, promote_caption_proof_artifact, proof_artifact_path,
+        proof_bindings_match, ready_duration_is_bounded,
         resolve_asrun_projection_alert_after_catch_up, resolve_caption_cue_miss_after_admission,
         resolved_snapshot_to_protocol, stalled_required_output,
     };
@@ -5870,6 +6328,51 @@ mod tests {
     const BULLETIN_ID: &str = "597f52ae-f16c-4ff8-ab32-60379cd950c4";
     const OTHER_BULLETIN_ID: &str = "697f52ae-f16c-48f8-ab32-60379cd950c4";
     const OUTPUT_PROOF_JOB_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    #[test]
+    fn indexed_resume_is_only_required_for_nonzero_canonical_ts_seeks() {
+        assert!(!indexed_resume_required("program.ts", 0));
+        assert!(indexed_resume_required("program.ts", 1));
+        assert!(indexed_resume_required("PROGRAM.TS", 1_000));
+        assert!(!indexed_resume_required("program.mts", 1_000));
+        assert!(!indexed_resume_required("program.tsv", 1_000));
+        assert!(!indexed_resume_required("program.mp4", 1_000));
+    }
+
+    #[test]
+    fn missing_indexed_resume_authority_defers_without_preparing_the_worker() {
+        assert!(indexed_resume_authority_missing("program.ts", 1_000, false));
+        assert!(!indexed_resume_authority_missing("program.ts", 0, false));
+        assert!(!indexed_resume_authority_missing(
+            "program.mp4",
+            1_000,
+            false
+        ));
+        assert!(!indexed_resume_authority_missing("program.ts", 1_000, true));
+
+        let rejection = WorkerEvent::CommandRejected {
+            command_id: "take-report".into(),
+            code: "indexed_resume_unavailable".into(),
+            message: "indexed derivative was not published".into(),
+        };
+        assert_eq!(
+            indexed_resume_unavailable_message(&rejection, "take-report"),
+            Some("indexed derivative was not published")
+        );
+        assert_eq!(
+            indexed_resume_unavailable_message(&rejection, "another-command"),
+            None
+        );
+        let other_rejection = WorkerEvent::CommandRejected {
+            command_id: "take-report".into(),
+            code: "media_load_failed".into(),
+            message: "different failure".into(),
+        };
+        assert_eq!(
+            indexed_resume_unavailable_message(&other_rejection, "take-report"),
+            None
+        );
+    }
 
     #[test]
     fn back_to_back_on_air_asset_uses_the_new_assets_actual_start() {
@@ -6842,7 +7345,7 @@ mod tests {
             decode_command_frame(&encode_command_frame(&dispatch).unwrap()).unwrap(),
             dispatch
         );
-        assert_eq!(dispatch.version.major, 12);
+        assert_eq!(dispatch.version.major, 14);
 
         let journal = root
             .join("channel-journals")
@@ -6897,7 +7400,7 @@ mod tests {
         );
         assert_eq!(facts[0].report_id, REPORT_ID);
         assert_eq!(facts[0].asset_sha256, ASSET_ID);
-        assert_eq!(PROTOCOL_VERSION.major, 12);
+        assert_eq!(PROTOCOL_VERSION.major, 14);
 
         super::replay_scheduled_take_journal(&store, &journal, CHANNEL_ID).unwrap();
         assert_eq!(
@@ -7482,6 +7985,67 @@ mod tests {
             label: "Test output".into(),
             required,
         }
+    }
+
+    #[test]
+    fn record_channel_failure_worker_process_exit_timed_out_preserves_root_and_teardown_detail() {
+        const CHANNEL: &str = "6b663964-1202-4e94-8aa1-35a518a7bf8b";
+        let tempdir = tempfile::tempdir().unwrap();
+        let db_path = tempdir.path().join("station.sqlite");
+        let store = StationStore::open(&db_path).unwrap();
+        put_channel(&store, CHANNEL);
+        super::record_channel_failure(
+            &store,
+            CHANNEL,
+            1234,
+            &OrchestrationError::Worker(SupervisorError::ProcessExit(Some(-1_073_741_819))),
+            Some(&SupervisorError::ProcessExitTimedOut),
+        )
+        .unwrap();
+        drop(store);
+        let store = StationStore::open(&db_path).unwrap();
+        let runtime = store.read_channel_runtime(CHANNEL).unwrap().unwrap();
+        assert_eq!(runtime.state, super::ChannelRuntimeState::Error);
+        let runtime_detail = runtime.detail.as_deref().unwrap();
+        assert!(
+            runtime_detail.contains("-1073741819"),
+            "runtime detail missing numeric process-exit code: {runtime_detail}"
+        );
+        assert!(
+            runtime_detail.contains("worker stop could not be confirmed"),
+            "runtime detail missing teardown message: {runtime_detail}"
+        );
+        let alerts = store.list_alert_events().unwrap();
+        let relevant: Vec<_> = alerts
+            .into_iter()
+            .filter(|alert| {
+                alert.resource_ref == CHANNEL
+                    && matches!(
+                        &alert.condition,
+                        super::AlertConditionKind::EncoderDeath | super::AlertConditionKind::OffAir
+                    )
+            })
+            .collect();
+        assert_eq!(
+            relevant.len(),
+            2,
+            "expected root and teardown alerts for channel"
+        );
+        assert!(
+            relevant
+                .iter()
+                .any(|alert| matches!(&alert.condition, super::AlertConditionKind::EncoderDeath))
+                && relevant
+                    .iter()
+                    .any(|alert| matches!(&alert.condition, super::AlertConditionKind::OffAir)),
+            "expected exactly EncoderDeath and OffAir alerts for channel"
+        );
+        assert!(
+            relevant
+                .iter()
+                .all(|alert| alert.detail.as_str() == runtime_detail),
+            "both alert details should equal persisted runtime detail"
+        );
     }
 
     #[test]

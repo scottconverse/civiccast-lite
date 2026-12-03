@@ -22,7 +22,9 @@ pub use automation_summary_authority::{
     AutomationSummaryJobRequest, AutomationSummaryJobState, AutomationSummaryOutput,
     AutomationSummaryTranscript, CloudSummaryProviderConfigHistory, cloud_summary_authority_digest,
 };
-pub use media_lifecycle_authority::{AssetRetentionHistoryEntry, MediaLifecycleScanResult};
+pub use media_lifecycle_authority::{
+    AssetRetentionHistoryEntry, IndexedResumeFailure, IndexedResumeRecord, MediaLifecycleScanResult,
+};
 pub use ott_authority::{
     OttAuthorityError, OttBeaconCollection, OttCatalogHistoryEntry, OttSessionIssue,
 };
@@ -14162,6 +14164,19 @@ impl StationStore {
             SQLITE_DONE => Ok(None),
             _ => Err(sqlite_error(self.database)),
         }
+    }
+
+    /// The measurement the worker may use to set playout gain. Only a
+    /// completed, passing loudness gate qualifies: a failed or unchecked gate
+    /// returns `None`, so the worker applies 0 dB instead of a gain derived
+    /// from a rejected or absent measurement.
+    pub fn read_playout_loudness(&self, asset_id: &str) -> Result<Option<i32>, String> {
+        Ok(self
+            .read_asset_loudness(asset_id)?
+            .and_then(|analysis| match analysis.status {
+                LoudnessGateStatus::Ok => analysis.measured_lufs_milli,
+                LoudnessGateStatus::Failed | LoudnessGateStatus::NotChecked => None,
+            }))
     }
 
     pub fn list_asset_loudness(&self) -> Result<Vec<AssetLoudnessAnalysis>, String> {

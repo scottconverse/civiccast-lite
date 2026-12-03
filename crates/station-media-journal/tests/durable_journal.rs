@@ -459,27 +459,51 @@ fn refuses_a_second_writer_until_the_first_owner_retires() {
     let _ = std::fs::remove_file(path);
 }
 
+fn append_event_record(path: &Path, frame: &[u8]) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(b"TLJR").unwrap();
+    file.write_all(&1_u16.to_le_bytes()).unwrap();
+    file.write_all(&0_u16.to_le_bytes()).unwrap();
+    file.write_all(&(frame.len() as u32).to_le_bytes()).unwrap();
+    file.write_all(&crc32(frame).to_le_bytes()).unwrap();
+    file.write_all(frame).unwrap();
+    file.sync_all().unwrap();
+}
+
 #[test]
-fn reopens_and_replays_an_immediately_previous_major_durable_event() {
-    let path = journal_path("legacy-v8-replay");
-    let (legacy, frame) = persisted_event_frame(1, PROTOCOL_VERSION.major - 1);
-    write_event_record(&path, &frame, 1);
+fn reopens_and_replays_mixed_v12_v13_v14_ready_history() {
+    let path = journal_path("mixed-v12-v13-v14-ready-history");
+    let mut expected = Vec::new();
+    for (sequence, major) in [
+        (1, PROTOCOL_VERSION.major - 2),
+        (2, PROTOCOL_VERSION.major - 1),
+        (3, PROTOCOL_VERSION.major),
+    ] {
+        let (legacy, frame) = persisted_event_frame(sequence, major);
+        append_event_record(&path, &frame);
+        expected.push(legacy);
+    }
 
     let mut reopened = JournalWriter::open(&path, WORKER_ID, CHANNEL_ID).unwrap();
-    assert_eq!(reopened.next_sequence(), 2);
-    assert_eq!(read_events(&path).unwrap(), vec![legacy.clone()]);
+    assert_eq!(reopened.next_sequence(), 4);
+    assert_eq!(read_events(&path).unwrap(), expected);
 
-    let current = event(2, WorkerEvent::ShutdownComplete);
+    let current = event(4, WorkerEvent::ShutdownComplete);
     reopened.append(&current).unwrap();
     drop(reopened);
-    assert_eq!(read_events(&path).unwrap(), vec![legacy, current]);
+    expected.push(current);
+    assert_eq!(read_events(&path).unwrap(), expected);
     let _ = std::fs::remove_file(path);
 }
 
 #[test]
-fn durable_replay_rejects_unsupported_majors_while_ipc_rejects_previous_major() {
+fn durable_replay_rejects_unsupported_majors_while_live_ipc_rejects_v12_and_v13() {
     for (label, major) in [
-        ("older", PROTOCOL_VERSION.major - 2),
+        ("older", PROTOCOL_VERSION.major - 3),
         ("future", PROTOCOL_VERSION.major + 1),
     ] {
         let path = journal_path(label);
@@ -499,11 +523,13 @@ fn durable_replay_rejects_unsupported_majors_while_ipc_rejects_previous_major() 
         let _ = std::fs::remove_file(path);
     }
 
-    let (_, previous_frame) = persisted_event_frame(1, PROTOCOL_VERSION.major - 1);
-    assert_eq!(
-        decode_event_frame(&previous_frame),
-        Err(ProtocolError::UnsupportedMajor(PROTOCOL_VERSION.major - 1))
-    );
+    for major in [PROTOCOL_VERSION.major - 2, PROTOCOL_VERSION.major - 1] {
+        let (_, frame) = persisted_event_frame(1, major);
+        assert_eq!(
+            decode_event_frame(&frame),
+            Err(ProtocolError::UnsupportedMajor(major))
+        );
+    }
 }
 
 #[test]

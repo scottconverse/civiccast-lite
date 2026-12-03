@@ -119,6 +119,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gstreamer",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
@@ -1779,14 +1780,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "station-analytics"
-version = "0.1.0"
-dependencies = [
- "serde",
- "sha2",
-]
-
-[[package]]
 name = "station-api"
 version = "0.1.0"
 dependencies = [
@@ -1891,21 +1884,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "station-contribution"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "station-control-room"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "station-domain"
 version = "0.1.0"
 dependencies = [
@@ -1993,10 +1971,12 @@ dependencies = [
  "gdk-pixbuf",
  "gstreamer",
  "gstreamer-pbutils",
+ "gstreamer-video",
  "image",
  "rustix",
  "serde_json",
  "sha2",
+ "socket2",
  "station-captions",
  "station-media-assets",
  "station-media-protocol",
@@ -2207,14 +2187,6 @@ dependencies = [
  "ureq",
  "windows-sys 0.61.2",
  "zeroize",
-]
-
-[[package]]
-name = "station-subscriptions"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

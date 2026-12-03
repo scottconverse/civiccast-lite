@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -8,14 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use station_media_assets::{
-    AssetError, derive_review_thumbnail, ingest_media, measure_loudness, transcode_playout_asset,
+    AssetError, derive_indexed_resume, derive_review_thumbnail, ingest_media, is_canonical_ts_path,
+    measure_loudness, transcode_playout_asset,
 };
 use station_media_lifecycle::{
     AssetLoudnessAnalysis, AssetThumbnail, IngestSourceKind, LoudnessGateStatus, MediaIngestJob,
     TranscodeFormat, TranscodeJob, TranscodeJobStatus, WatchFolderConfig,
 };
 use station_schedule::{AssetReadiness, MediaAsset};
-use station_storage::StationStore;
+use station_storage::{IndexedResumeRecord, StationStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
@@ -94,6 +96,19 @@ pub enum ThumbnailOutcome {
 pub struct WatchScanOutcome {
     pub scanned_files: usize,
     pub queued_job_ids: Vec<String>,
+}
+
+const INDEXED_RESUME_BATCH_SIZE: usize = 8;
+
+pub struct IndexedResumeWorker {
+    database_path: PathBuf,
+    resume_root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedResumeOutcome {
+    Ready { asset_id: String },
+    Failed { asset_id: String, detail: String },
 }
 
 impl IngestWorker {
@@ -239,6 +254,164 @@ impl ThumbnailWorker {
             asset_id: asset.asset_id,
             thumbnail_sha256: artifact.thumbnail_sha256,
         }))
+    }
+}
+
+impl IndexedResumeWorker {
+    pub fn new(database_path: impl Into<PathBuf>) -> Self {
+        let database_path = database_path.into();
+        let resume_root = database_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("media-indexed-resume");
+        Self {
+            database_path,
+            resume_root,
+        }
+    }
+
+    pub fn run_once(&self) -> Result<Vec<IndexedResumeOutcome>, IngestWorkerError> {
+        let started_at_unix_ms = system_time_millis()?;
+        let store = StationStore::open(&self.database_path).map_err(IngestWorkerError::Storage)?;
+        let repairs = store
+            .list_indexed_resume_repairs(1, started_at_unix_ms)
+            .map_err(IngestWorkerError::Storage)?;
+        let candidates = store
+            .list_indexed_resume_backfill_candidates(INDEXED_RESUME_BATCH_SIZE, started_at_unix_ms)
+            .map_err(IngestWorkerError::Storage)?;
+        drop(store);
+        if candidates.is_empty() && repairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.prepare_root();
+        let mut outcomes = Vec::with_capacity(candidates.len() + repairs.len());
+        for old in repairs {
+            let result = match &root {
+                Ok(root) => self.repair_candidate(root, &old),
+                Err(error) => Err(error.clone()),
+            };
+            let retry_at = if result.is_err() {
+                Some(system_time_millis()?.saturating_add(60_000))
+            } else {
+                None
+            };
+            StationStore::open(&self.database_path)
+                .and_then(|store| store.finish_indexed_resume_repair(&old, retry_at))
+                .map_err(IngestWorkerError::Storage)?;
+            outcomes.push(match result {
+                Ok(()) => IndexedResumeOutcome::Ready {
+                    asset_id: old.asset_id,
+                },
+                Err(detail) => IndexedResumeOutcome::Failed {
+                    asset_id: old.asset_id,
+                    detail: bounded_indexed_resume_detail(&detail),
+                },
+            });
+        }
+        for asset in candidates {
+            let error = match &root {
+                Ok(root) => self.backfill_candidate(root, &asset, None).err(),
+                Err(error) => Some(error.clone()),
+            };
+            match error {
+                Some(detail) => {
+                    let detail = bounded_indexed_resume_detail(&detail);
+                    let failed_at_unix_ms = system_time_millis()?;
+                    let _ = self.record_failure(&asset.asset_id, &detail, failed_at_unix_ms);
+                    outcomes.push(IndexedResumeOutcome::Failed {
+                        asset_id: asset.asset_id,
+                        detail,
+                    });
+                }
+                None => outcomes.push(IndexedResumeOutcome::Ready {
+                    asset_id: asset.asset_id,
+                }),
+            }
+        }
+        Ok(outcomes)
+    }
+
+    fn prepare_root(&self) -> Result<PathBuf, String> {
+        let database_parent = self.database_path.parent().unwrap_or(Path::new("."));
+        let database_root = if database_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            database_parent
+        };
+        let database_root = fs::canonicalize(database_root)
+            .map_err(|error| format!("canonicalize indexed resume data root: {error}"))?;
+        let expected_root = database_root.join("media-indexed-resume");
+        fs::create_dir_all(&self.resume_root)
+            .map_err(|error| format!("create indexed resume root: {error}"))?;
+        let root = fs::canonicalize(&self.resume_root)
+            .map_err(|error| format!("canonicalize indexed resume root: {error}"))?;
+        if root != expected_root {
+            return Err("indexed resume root is not the deterministic permitted root".into());
+        }
+        if !root.is_dir() {
+            return Err("indexed resume root is not a directory".into());
+        }
+        Ok(root)
+    }
+
+    fn repair_candidate(&self, root: &Path, old: &IndexedResumeRecord) -> Result<(), String> {
+        if verify_indexed_resume_artifact(root, old).is_ok() {
+            return Ok(());
+        }
+        let asset = StationStore::open(&self.database_path)?
+            .read_media_asset(&old.asset_id)?
+            .ok_or_else(|| "indexed resume source asset disappeared".to_string())?;
+        if asset.readiness != AssetReadiness::Ready {
+            return Err("indexed resume source asset is not ready".into());
+        }
+        self.backfill_candidate(root, &asset, Some(old))
+    }
+
+    fn backfill_candidate(
+        &self,
+        root: &Path,
+        asset: &MediaAsset,
+        old: Option<&IndexedResumeRecord>,
+    ) -> Result<(), String> {
+        if !is_canonical_ts_path(Path::new(&asset.media_path)) {
+            return Err(
+                "ready asset is not a canonical TS source; indexed resume was not derived".into(),
+            );
+        }
+        let artifact = derive_indexed_resume(&asset.media_path, root, &asset.asset_id)
+            .map_err(|error| operator_error(&error))?;
+        let media_path = artifact
+            .media_path
+            .to_str()
+            .ok_or_else(|| "indexed resume artifact path is not valid Unicode".to_string())?
+            .to_string();
+        let record = IndexedResumeRecord {
+            asset_id: asset.asset_id.clone(),
+            media_path,
+            sha256: artifact.sha256,
+            size_bytes: artifact.size_bytes,
+        };
+        verify_indexed_resume_artifact(root, &record)?;
+        let store = StationStore::open(self.database_path.as_path())?;
+        let current = store
+            .read_media_asset(&asset.asset_id)?
+            .ok_or_else(|| "indexed resume source asset disappeared".to_string())?;
+        if current.readiness != AssetReadiness::Ready || current.media_path != asset.media_path {
+            return Err(
+                "indexed resume source asset is no longer ready at the selected path".into(),
+            );
+        }
+        let verified_at_unix_ms = system_time_millis().map_err(|error| format!("{error:?}"))?;
+        if let Some(old) = old {
+            store.replace_unavailable_indexed_resume(old, &record, verified_at_unix_ms)
+        } else {
+            store.record_indexed_resume_ready(&record, verified_at_unix_ms)
+        }
+    }
+
+    fn record_failure(&self, asset_id: &str, detail: &str, now_unix_ms: i64) -> Result<(), String> {
+        StationStore::open(&self.database_path)
+            .and_then(|store| store.record_indexed_resume_failure(asset_id, detail, now_unix_ms))
     }
 }
 
@@ -464,11 +637,13 @@ pub fn run_until(
     let worker = IngestWorker::new(database_path, media_library);
     let transcode_worker = TranscodeWorker::new(database_path, media_library);
     let thumbnail_worker = ThumbnailWorker::new(database_path);
+    let indexed_resume_worker = IndexedResumeWorker::new(database_path);
     let watch_folders = WatchFolderMonitor::new(database_path);
     worker.recover_interrupted()?;
     transcode_worker.recover_interrupted()?;
     let mut next_watch_scan = Instant::now();
     let mut next_thumbnail_scan = Instant::now();
+    let mut next_indexed_resume_scan = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if Instant::now() >= next_watch_scan {
             watch_folders
@@ -485,11 +660,70 @@ pub fn run_until(
             let _ = thumbnail_worker.run_once();
             next_thumbnail_scan = Instant::now() + Duration::from_secs(5);
         }
+        if Instant::now() >= next_indexed_resume_scan {
+            // Derivative remux remains in the existing off-air ingest owner.
+            // Per-item errors are recorded with bounded retry state and never
+            // change canonical media readiness or stop healthy ingest/transcode.
+            let _ = indexed_resume_worker.run_once();
+            next_indexed_resume_scan = Instant::now() + Duration::from_secs(5);
+        }
         if ingest_idle && transcode_idle {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
     Ok(())
+}
+
+fn verify_indexed_resume_artifact(root: &Path, record: &IndexedResumeRecord) -> Result<(), String> {
+    let root = fs::canonicalize(root)
+        .map_err(|error| format!("canonicalize indexed resume root: {error}"))?;
+    let path = Path::new(&record.media_path);
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("inspect indexed resume artifact: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("indexed resume artifact must be a regular non-link file".into());
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| format!("canonicalize indexed resume artifact: {error}"))?;
+    if !canonical.starts_with(&root) {
+        return Err("indexed resume artifact escapes the permitted derivative root".into());
+    }
+    let metadata = fs::metadata(&canonical)
+        .map_err(|error| format!("inspect indexed resume artifact: {error}"))?;
+    if metadata.len() != record.size_bytes {
+        return Err("indexed resume artifact size does not match derived identity".into());
+    }
+    let digest = sha256_file(&canonical)?;
+    if digest != record.sha256 {
+        return Err("indexed resume artifact digest does not match derived identity".into());
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        fs::File::open(path).map_err(|error| format!("open indexed resume artifact: {error}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("read indexed resume artifact: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn bounded_indexed_resume_detail(detail: &str) -> String {
+    let detail = detail.trim();
+    let mut bounded: String = detail.chars().take(512).collect();
+    if bounded.is_empty() {
+        bounded = "indexed-resume derivative backfill failed".into();
+    }
+    bounded
 }
 
 fn operator_error(error: &AssetError) -> String {
@@ -546,7 +780,7 @@ fn analyze_loudness(asset: &MediaAsset) -> AssetLoudnessAnalysis {
                 target_lufs_milli: TARGET_MILLI,
                 detail: (!passed).then(|| {
                     format!(
-                        "Measured {:.2} LUFS; ingest target is -24.00 LUFS ±2.00 LU. Normalize before air.",
+                        "Measured {:.2} LUFS; ingest target is -24.00 LUFS ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â±2.00 LU. Normalize before air.",
                         f64::from(measured) / 1_000.0
                     )
                 }),

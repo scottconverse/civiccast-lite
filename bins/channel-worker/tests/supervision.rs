@@ -52,6 +52,50 @@ fn supervision_test_guard() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn publish_indexed_resume_authority(
+    database: &Path,
+    stored_path: &Path,
+    asset_id: &str,
+    now_ms: i64,
+) {
+    // Isolated fixture root alongside the store; created by `derive_indexed_resume`.
+    let root = database
+        .parent()
+        .expect("database parent exists")
+        .join("media-indexed-resume");
+    let artifact = station_media_assets::derive_indexed_resume(stored_path, &root, asset_id)
+        .expect("derive indexed resume");
+    StationStore::open(database)
+        .expect("open station store")
+        .record_indexed_resume_ready(
+            &station_storage::IndexedResumeRecord {
+                asset_id: asset_id.to_owned(),
+                media_path: artifact.media_path.to_string_lossy().into_owned(),
+                sha256: artifact.sha256,
+                size_bytes: artifact.size_bytes,
+            },
+            now_ms,
+        )
+        .expect("record indexed resume ready");
+}
+
+fn finish_indexed_dispatch(
+    controller: &mut ChannelController,
+    dispatch_at: i64,
+) -> DispatchTransition {
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    loop {
+        if let Some(transition) = controller.run_once(dispatch_at).unwrap() {
+            return transition;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "indexed fixture did not take"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn journal_path() -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,6 +180,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
             ChannelCommand::LoadAsset {
                 asset_id: asset.asset_id.clone(),
                 media_path: asset.stored_path.to_string_lossy().into_owned(),
+                measured_lufs_milli: None,
             },
             Duration::from_secs(5),
         )
@@ -205,6 +250,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
             ChannelCommand::LoadAsset {
                 asset_id: second_asset.asset_id.clone(),
                 media_path: second_asset.stored_path.to_string_lossy().into_owned(),
+                measured_lufs_milli: None,
             },
             Duration::from_secs(5),
         )
@@ -496,8 +542,9 @@ fn restart_reconciles_a_crash_active_tone_before_reactivation() {
 fn committed_schedule_is_loaded_aired_and_completed_only_after_worker_acknowledgments() {
     let _guard = supervision_test_guard();
     let journal = journal_path();
-    let database = journal.with_extension("dispatch.db");
     let media_root = journal.with_extension("dispatch-media");
+    let database = media_root.join("dispatch.db");
+    let journal = media_root.join(journal.file_name().unwrap());
     fs::create_dir_all(&media_root).unwrap();
     let source = media_root.join("scheduled.ts");
     generate_fixture(&source, "ball");
@@ -621,9 +668,17 @@ fn committed_schedule_is_loaded_aired_and_completed_only_after_worker_acknowledg
         controller.run_once(starts_at + 500).unwrap(),
         Some(DispatchTransition::Loaded { .. })
     ));
+    assert_eq!(controller.run_once(starts_at + 500).unwrap(), None);
+    publish_indexed_resume_authority(
+        &database,
+        &ingested.stored_path,
+        &ingested.asset_id,
+        starts_at + 500,
+    );
+    assert_eq!(controller.run_once(starts_at + 500).unwrap(), None);
     assert!(matches!(
-        controller.run_once(starts_at + 500).unwrap(),
-        Some(DispatchTransition::OnAir { .. })
+        finish_indexed_dispatch(&mut controller, starts_at + 500),
+        DispatchTransition::OnAir { .. }
     ));
     assert!(matches!(
         controller.run_once(starts_at + 60_000).unwrap(),
@@ -645,7 +700,7 @@ fn committed_schedule_is_loaded_aired_and_completed_only_after_worker_acknowledg
             .iter()
             .filter(|event| matches!(event.event, WorkerEvent::AssetLoaded { .. }))
             .count(),
-        3
+        4
     );
     assert_eq!(
         events
@@ -881,8 +936,9 @@ fn expired_unstarted_item_is_missed_and_current_item_takes_at_catch_up_time() {
     let _guard = supervision_test_guard();
     const CURRENT_ITEM: &str = "d2b12490-04bf-466f-9317-a19953229642";
     let journal = journal_path();
-    let database = journal.with_extension("catch-up.db");
     let media_root = journal.with_extension("catch-up-media");
+    let database = media_root.join("catch-up.db");
+    let journal = media_root.join(journal.file_name().unwrap());
     fs::create_dir_all(&media_root).unwrap();
     let stale_source = media_root.join("stale.ts");
     let current_source = media_root.join("current.ts");
@@ -986,9 +1042,31 @@ fn expired_unstarted_item_is_missed_and_current_item_takes_at_catch_up_time() {
         DispatchStatus::Missed
     );
     drop(store);
+    assert_eq!(controller.run_once(now).unwrap(), None);
+    publish_indexed_resume_authority(
+        &database,
+        &current_asset.stored_path,
+        &current_asset.asset_id,
+        now,
+    );
+    let store = StationStore::open(&database).unwrap();
+    let indexed = store
+        .read_indexed_resume(&current_asset.asset_id)
+        .unwrap()
+        .unwrap();
+    let derivative_bytes = fs::read(&indexed.media_path).unwrap();
+    fs::remove_file(&indexed.media_path).unwrap();
+    assert_eq!(controller.run_once(now).unwrap(), None);
+    assert_eq!(
+        store.list_indexed_resume_repairs(1, now).unwrap(),
+        vec![indexed.clone()]
+    );
+    fs::write(&indexed.media_path, derivative_bytes).unwrap();
+    drop(store);
+    assert_eq!(controller.run_once(now).unwrap(), None);
     assert!(matches!(
-        controller.run_once(now).unwrap(),
-        Some(DispatchTransition::OnAir { ref report_id })
+        finish_indexed_dispatch(&mut controller, now),
+        DispatchTransition::OnAir { ref report_id }
             if report_id == "catch-up-current-report"
     ));
     controller.shutdown(Duration::from_secs(3)).unwrap();
@@ -1217,9 +1295,16 @@ fn long_live_takeover_hands_back_to_the_schedule_item_valid_now() {
         )
         .unwrap();
     drop(store);
+    publish_indexed_resume_authority(
+        &database,
+        &next_asset.stored_path,
+        &next_asset.asset_id,
+        next_starts_at,
+    );
+    assert_eq!(controller.run_once(next_starts_at + 500).unwrap(), None);
     assert!(matches!(
-        controller.run_once(next_starts_at + 500).unwrap(),
-        Some(DispatchTransition::LiveCompleted { .. })
+        finish_indexed_dispatch(&mut controller, next_starts_at + 500),
+        DispatchTransition::LiveCompleted { .. }
     ));
     let store = StationStore::open(&database).unwrap();
     assert_eq!(
@@ -1325,6 +1410,7 @@ fn daemon_loop_discovers_an_enabled_channel_and_completes_its_committed_item() {
         .unwrap();
     let asset_id = ingested.asset_id;
     drop(store);
+    publish_indexed_resume_authority(&database, &ingested.stored_path, &asset_id, 0);
 
     let stop = Arc::new(AtomicBool::new(false));
     let runner_stop = Arc::clone(&stop);

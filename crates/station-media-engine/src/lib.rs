@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, TryLockError,
-    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering},
     mpsc::{self, SyncSender, TrySendError},
 };
 use std::thread::JoinHandle;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use gdk_pixbuf::Pixbuf;
 use gst::prelude::*;
 use gstreamer as gst;
+use gstreamer_video as gst_video;
 use image::{ImageReader, Limits};
 use sha2::{Digest, Sha256};
 use station_media_protocol::{
@@ -306,6 +307,7 @@ pub enum EngineError {
         audio_ready: bool,
     },
     ProgramAlreadyStarted,
+    ProgramRetirement(String),
     LoadRequiresFallback,
     LiveNotArmed,
     LiveActive,
@@ -338,6 +340,11 @@ pub struct PersistentPlayout {
     fallback_audio: gst::Element,
     audio_fallback_pad: gst::Pad,
     audio_program_pad: gst::Pad,
+    switch_fence: Arc<SwitchEventFence>,
+    variant_gains: Vec<VariantGain>,
+    /// Stored loudness measurement of the loaded asset, when its ingest gate
+    /// passed. `None` selects 0 dB for programme rather than a guessed gain.
+    program_measured_lufs_milli: Option<i32>,
     output_counters: Vec<OutputCounter>,
     output_audio_counters: Vec<Arc<AtomicU64>>,
     output_profile: OutputProfileId,
@@ -422,7 +429,14 @@ struct LoudnessVariant {
     audio_convert_in: gst::Element,
     audio_resample_in: gst::Element,
     audio_input_caps: gst::Element,
-    normalizer: gst::Element,
+    loudness_target: LoudnessTarget,
+    /// Programme gain, set from the active source's stored measurement. Its
+    /// linear value carries the limiter headroom as well as the programme gain.
+    gain: gst::Element,
+    limiter: gst::Element,
+    /// Fixed calibration trim after the limiter, cancelling the headroom that
+    /// the gain element adds ahead of it.
+    headroom: gst::Element,
     audio_convert_out: gst::Element,
     audio_resample_out: gst::Element,
     audio_output_caps: gst::Element,
@@ -431,6 +445,89 @@ struct LoudnessVariant {
     audio_buffers: Arc<AtomicU64>,
     mux: gst::Element,
     transport_fanout: gst::Element,
+}
+
+/// One variant's programme gain, kept for switch-time updates. Each variant
+/// has its own loudness target, so one stored measurement produces a different
+/// gain in each.
+struct VariantGain {
+    target: LoudnessTarget,
+    gain: gst::Element,
+    applied_milli_db: AtomicI32,
+}
+
+/// rglimiter's ceiling is a fixed 0 dBFS and it exposes no threshold, so the
+/// graph keeps this much headroom for true peaks: the gain element adds it
+/// ahead of the limiter and the trim element takes it back afterwards. Material
+/// that never reaches the ceiling therefore still lands on its loudness target,
+/// while limited peaks leave the limiter at -2 dBFS. This replaces the removed
+/// normalizer's `max-true-peak -2.0` contract.
+const LIMITER_HEADROOM_DB: f64 = 2.0;
+/// The gain element's linear range ends at +20 dB; a measured value outside
+/// this bound is a data fault, not a level to apply.
+const MAX_PROGRAM_GAIN_MILLI_DB: i32 = 20_000;
+
+/// Drops the stream boundary events a source switch replays into the video
+/// branch. input-selector forwards the newly active pad's sticky stream-start
+/// and stream-collection, and `videorate`, the encoder and the caption inserter
+/// treat either as a new stream: with the events forwarded, the post-EOS return
+/// to fallback stops producing video PTS and a caption queued across a switch is
+/// lost. Caps and tags keep flowing so a real renegotiation still reaches the
+/// branch. A boundary event seen outside the fence is forwarded: it means the
+/// event was replayed later than the switch itself. The fence covers the first
+/// replay wave only, and the forced key unit carries the video branch across the
+/// rest of the switch. Nothing here writes to stderr: the engine runs inside the
+/// channel worker, whose contract is a clean stderr on a healthy run.
+#[derive(Debug)]
+struct SwitchEventFence {
+    armed: AtomicBool,
+    absorbed: AtomicU64,
+}
+
+impl SwitchEventFence {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            absorbed: AtomicU64::new(0),
+        })
+    }
+
+    fn arm(&self) {
+        self.absorbed.store(0, Ordering::Relaxed);
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    fn disarm(&self) -> u64 {
+        self.armed.store(false, Ordering::Relaxed);
+        self.absorbed.load(Ordering::Relaxed)
+    }
+}
+
+/// Holds the switch boundary fence open for a whole source operation, including
+/// the recovery that runs after a failed switch. Closing the fence when the pad
+/// change returns would reopen the graph while a rollback is still changing the
+/// active pad: restoring the previous pads and releasing a live request pad that
+/// may still be active both replay that pad's sticky stream-start and
+/// stream-collection, which is exactly what the fence exists to absorb. The
+/// caller owns the hold so it spans those recovery paths, and dropping it
+/// always disarms, so no return path can leave the fence armed.
+struct SwitchFenceHold {
+    fence: Arc<SwitchEventFence>,
+}
+
+impl SwitchFenceHold {
+    fn open(fence: &Arc<SwitchEventFence>) -> Self {
+        fence.arm();
+        Self {
+            fence: Arc::clone(fence),
+        }
+    }
+}
+
+impl Drop for SwitchFenceHold {
+    fn drop(&mut self) {
+        self.fence.disarm();
+    }
 }
 
 pub struct OnAirSubscription {
@@ -701,6 +798,7 @@ impl PersistentPlayout {
         }
         let profile = output_profile.profile();
         let variant_contracts = output_variant_contracts(outputs, profile)?;
+        let switch_fence = SwitchEventFence::new();
         let startup_started = Instant::now();
         gst::init().map_err(|error| EngineError::Initialization(error.to_string()))?;
         let proof_artifact_root = proof_artifact_root
@@ -781,6 +879,11 @@ impl PersistentPlayout {
             .map_err(|error| build_error("videotestsrc", error))?;
         let program_queue = element("queue", "program-queue")?;
         let video_selector = selector("video-source-selector")?;
+        // A source switch must not look like a new stream to the video branch;
+        // see SwitchEventFence. The audio branch carries no fence: the loudness
+        // normalizer it was written for is gone, and the splice it stalled on
+        // no longer exists.
+        install_switch_event_fence(&video_selector, "video-source-selector", &switch_fence)?;
         let video_timeline = gst::ElementFactory::make("identity")
             .name("continuous-video-timeline")
             .property("single-segment", true)
@@ -1070,7 +1173,9 @@ impl PersistentPlayout {
                     &variant.audio_convert_in,
                     &variant.audio_resample_in,
                     &variant.audio_input_caps,
-                    &variant.normalizer,
+                    &variant.gain,
+                    &variant.limiter,
+                    &variant.headroom,
                     &variant.audio_convert_out,
                     &variant.audio_resample_out,
                     &variant.audio_output_caps,
@@ -1179,7 +1284,9 @@ impl PersistentPlayout {
                 &variant.audio_convert_in,
                 &variant.audio_resample_in,
                 &variant.audio_input_caps,
-                &variant.normalizer,
+                &variant.gain,
+                &variant.limiter,
+                &variant.headroom,
                 &variant.audio_convert_out,
                 &variant.audio_resample_out,
                 &variant.audio_output_caps,
@@ -1290,6 +1397,14 @@ impl PersistentPlayout {
             .map(|branch| Arc::clone(&branch.recording_capture_ingress))
             .collect();
         let output_variant_count = loudness_variants.len();
+        let variant_gains = loudness_variants
+            .iter()
+            .map(|variant| VariantGain {
+                target: variant.loudness_target,
+                gain: variant.gain.clone(),
+                applied_milli_db: AtomicI32::new(0),
+            })
+            .collect();
         let program_transport = loudness_variants[output_branches[0].variant_index]
             .mux
             .static_pad("src")
@@ -1307,6 +1422,9 @@ impl PersistentPlayout {
             fallback_audio,
             audio_fallback_pad,
             audio_program_pad,
+            switch_fence,
+            variant_gains,
+            program_measured_lufs_milli: None,
             output_counters,
             output_audio_counters,
             output_profile,
@@ -1977,6 +2095,7 @@ impl PersistentPlayout {
             let before = self.live_buffer_counts().ok_or(EngineError::LiveNotArmed)?;
             self.wait_for_live_activity(before, Duration::from_secs(2))?;
         }
+        let previous_role = self.active_source().ok();
         let previous_video: Option<gst::Pad> = self.video_selector.property("active-pad");
         let previous_audio: Option<gst::Pad> = self.audio_selector.property("active-pad");
         let (video_pad, audio_pad) = match role {
@@ -1990,9 +2109,22 @@ impl PersistentPlayout {
                 (&program.video_pad, &program.audio_pad)
             }
         };
-        self.set_active_pads(video_pad, audio_pad)?;
-        if let Err(error) = self.wait_for_source(role, Duration::from_secs(2)) {
+        // Only a real pad change replays stream boundaries. Selecting the source
+        // that is already active is idempotent and must not open a fence, or a
+        // later legitimate stream boundary would be treated as switch noise.
+        let changed = previous_video.as_ref().map(|pad| pad.name().to_string())
+            != Some(video_pad.name().to_string())
+            || previous_audio.as_ref().map(|pad| pad.name().to_string())
+                != Some(audio_pad.name().to_string());
+        let _fence = changed.then(|| SwitchFenceHold::open(&self.switch_fence));
+        if let Err(error) = self.apply_source_switch(video_pad, audio_pad, role) {
+            // A selector change that failed in `wait_for_source` already moved
+            // the pads, so the rollback is a second real pad change that runs
+            // while the fence is still held.
             self.restore_active_pads(previous_video, previous_audio);
+            // The pads are back on the previous source, so the gain must be
+            // too: a failed take must not leave the fallback tone boosted.
+            self.apply_variant_gain(previous_role.unwrap_or(SourceRole::Fallback));
             return Err(error);
         }
         if role != SourceRole::Fallback {
@@ -2002,7 +2134,13 @@ impl PersistentPlayout {
     }
 
     pub fn load_file(&mut self, media_path: impl AsRef<Path>) -> Result<(), EngineError> {
-        self.load_validated_file(media_path)
+        self.load_validated_file(media_path)?;
+        // This entry point carries no measurement, so the loaded programme
+        // plays at 0 dB. Clear the previous programme's measurement only after
+        // the install succeeds: a rejected load leaves its caller's measurement
+        // and the parked programme's gain untouched.
+        self.program_measured_lufs_milli = None;
+        Ok(())
     }
 
     /// Starts the prepared program at an explicit media position and takes it
@@ -2062,8 +2200,17 @@ impl PersistentPlayout {
         let candidate_video_pad = candidate.video_pad.clone();
         let candidate_audio_pad = candidate.audio_pad.clone();
         let previous = self.live_program.replace(candidate);
+        // Held across the switch and both teardowns below: a failed switch puts
+        // the old branch back and removes the candidate whose request pad may
+        // still be the selector's active pad, so releasing it is a real pad
+        // change that replays stream boundaries.
+        let _fence = SwitchFenceHold::open(&self.switch_fence);
         if was_live
-            && let Err(error) = self.set_active_pads(&candidate_video_pad, &candidate_audio_pad)
+            && let Err(error) = self.apply_source_switch(
+                &candidate_video_pad,
+                &candidate_audio_pad,
+                SourceRole::Live,
+            )
         {
             let failed = self
                 .live_program
@@ -2076,6 +2223,9 @@ impl PersistentPlayout {
                 &self.audio_selector,
                 &failed,
             );
+            // The old live branch is back on the selectors, and live always
+            // carries 0 dB, never the requested programme's gain.
+            self.apply_variant_gain(SourceRole::Live);
             return Err(error);
         }
         if let Some(previous) = previous {
@@ -2117,60 +2267,176 @@ impl PersistentPlayout {
         })
     }
 
+    /// Loads a verified asset with no loudness measurement, so its programme
+    /// plays at 0 dB. Callers that hold the stored measurement use
+    /// [`Self::load_asset_with_loudness`].
     pub fn load_asset(
         &mut self,
         asset_id: &str,
         media_path: impl AsRef<Path>,
     ) -> Result<(), EngineError> {
-        station_media_assets::verify_media_identity(media_path.as_ref(), asset_id)
-            .map_err(|error| EngineError::MediaRejected(format!("{error:?}")))?;
-        self.load_validated_file(media_path)
+        self.load_asset_with_loudness(asset_id, media_path, None)
     }
 
+    /// Loads a verified asset with the loudness its ingest gate measured. A
+    /// `None` measurement (absent, failed or unchecked) plays at 0 dB with a
+    /// warning: playout never guesses a gain, and the ingest gate remains the
+    /// defence that keeps unmeasured material out of the library.
+    pub fn load_asset_with_loudness(
+        &mut self,
+        asset_id: &str,
+        media_path: impl AsRef<Path>,
+        measured_lufs_milli: Option<i32>,
+    ) -> Result<(), EngineError> {
+        station_media_assets::verify_media_identity(media_path.as_ref(), asset_id)
+            .map_err(|error| EngineError::MediaRejected(format!("{error:?}")))?;
+        self.load_validated_file(media_path)?;
+        self.program_measured_lufs_milli = measured_lufs_milli;
+        if measured_lufs_milli.is_none() {
+            eprintln!(
+                "station media engine has no passing loudness measurement for asset {asset_id}: \
+                 programme gain is 0 dB"
+            );
+        }
+        Ok(())
+    }
+
+    /// Takes a worker-verified indexed-resume derivative at a nonzero media
+    /// offset. The caller has already authenticated the derivative path,
+    /// size and digest. The parked canonical programme branch is kept live and
+    /// reusable until this take succeeds: a failed take retires only the
+    /// derivative, restores the parked branch pointers and gain, and relies on
+    /// `select(SourceRole::Program)`'s existing rollback so the active source
+    /// and fallback tone stay consistent. The canonical asset is never
+    /// reloaded, rehashed or remuxed here.
+    pub fn take_verified_resume_program_at(
+        &mut self,
+        media_path: impl AsRef<Path>,
+        measured_lufs_milli: Option<i32>,
+        media_offset_ms: u64,
+    ) -> Result<(), EngineError> {
+        if self.active_source()? == SourceRole::Program {
+            return Err(EngineError::LoadRequiresFallback);
+        }
+        let parked = self.file_program.take();
+        let previous_video_pad = self.video_program_pad.clone();
+        let previous_audio_pad = self.audio_program_pad.clone();
+        let previous_lufs = self.program_measured_lufs_milli;
+        let derivative = match self.install_validated_file_program(media_path.as_ref()) {
+            Ok(program) => program,
+            Err(error) => {
+                if let Some(parked) = parked {
+                    self.file_program = Some(parked);
+                }
+                return Err(error);
+            }
+        };
+        self.video_program_pad = derivative.video_pad.clone();
+        self.audio_program_pad = derivative.audio_pad.clone();
+        self.file_program = Some(derivative);
+        self.program_measured_lufs_milli = measured_lufs_milli;
+        if measured_lufs_milli.is_none() {
+            eprintln!(
+                "station media engine has no passing loudness measurement for the verified indexed-resume derivative: programme gain is 0 dB"
+            );
+        }
+        match self.take_program_at(media_offset_ms) {
+            Ok(()) => {
+                if let Some(previous) = parked {
+                    if let Err(error) = self.retire_file_program(&previous) {
+                        eprintln!(
+                            "station media engine could not retire the previous program branch: {error:?}"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let failed = self
+                    .file_program
+                    .take()
+                    .expect("derivative was installed before take");
+                self.file_program = parked;
+                self.video_program_pad = previous_video_pad;
+                self.audio_program_pad = previous_audio_pad;
+                self.program_measured_lufs_milli = previous_lufs;
+                Err(retirement_context(error, self.retire_file_program(&failed)))
+            }
+        }
+    }
+
+    /// Installs and validates one file programme branch. The programme
+    /// measurement is deliberately left alone here: this call owns the branch,
+    /// not the gain. Clearing it up front would wipe the measurement of the
+    /// programme that is still parked when a load is rejected, and the next take
+    /// would play at 0 dB. Each caller sets or clears it once its own load has
+    /// succeeded.
     fn load_validated_file(&mut self, media_path: impl AsRef<Path>) -> Result<(), EngineError> {
         if self.active_source()? == SourceRole::Program {
             return Err(EngineError::LoadRequiresFallback);
         }
-        station_media_assets::validate_media(media_path.as_ref())
+        let program = self.install_validated_file_program(media_path.as_ref())?;
+        self.video_program_pad = program.video_pad.clone();
+        self.audio_program_pad = program.audio_pad.clone();
+        if let Some(previous) = self.file_program.replace(program) {
+            // The replacement is installed and validated, so the load itself
+            // succeeded. A failed teardown must still be visible: the detached
+            // branch is inert but its elements may not have reached NULL.
+            if let Err(error) = self.retire_file_program(&previous) {
+                eprintln!(
+                    "station media engine could not retire the previous program branch: {error:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs, prerolls and validates one file programme branch without
+    /// publishing it to the engine's programme slot. The caller owns the
+    /// returned branch and must either publish it via `file_program` or retire
+    /// it via `retire_file_program`. Programme measurement is not touched here:
+    /// publishing the gain is part of the caller's own transaction.
+    fn install_validated_file_program(
+        &self,
+        media_path: &Path,
+    ) -> Result<FileProgram, EngineError> {
+        station_media_assets::validate_media(media_path)
             .map_err(|error| EngineError::MediaRejected(format!("{error:?}")))?;
         let program = install_file_program(
             &self.pipeline,
-            media_path.as_ref(),
+            media_path,
             &self.video_selector,
             &self.audio_selector,
             self.output_profile.profile(),
         )?;
         for element in &program.elements {
             if let Err(error) = element.set_state(gst::State::Paused) {
-                remove_file_program(
-                    &self.pipeline,
-                    &self.video_selector,
-                    &self.audio_selector,
-                    &program,
-                );
-                return Err(EngineError::State(error.to_string()));
+                return Err(retirement_context(
+                    EngineError::State(error.to_string()),
+                    self.retire_file_program(&program),
+                ));
             }
         }
         if let Err(error) = wait_for_file_decode(&program, &self.pipeline, Duration::from_secs(5)) {
-            remove_file_program(
-                &self.pipeline,
-                &self.video_selector,
-                &self.audio_selector,
-                &program,
-            );
-            return Err(error);
+            return Err(retirement_context(
+                error,
+                self.retire_file_program(&program),
+            ));
         }
-        self.video_program_pad = program.video_pad.clone();
-        self.audio_program_pad = program.audio_pad.clone();
-        if let Some(previous) = self.file_program.replace(program) {
-            remove_file_program(
-                &self.pipeline,
-                &self.video_selector,
-                &self.audio_selector,
-                &previous,
-            );
-        }
-        Ok(())
+        Ok(program)
+    }
+
+    /// Retires an installed file programme branch through the shared
+    /// `remove_file_program` teardown. Callers only ever retire a branch that
+    /// is no longer reachable from `file_program` / `video_program_pad` /
+    /// `audio_program_pad`.
+    fn retire_file_program(&self, program: &FileProgram) -> Result<(), EngineError> {
+        remove_file_program(
+            &self.pipeline,
+            &self.video_selector,
+            &self.audio_selector,
+            program,
+        )
     }
 
     fn start_prepared_program(&mut self, media_offset_ms: u64) -> Result<(), EngineError> {
@@ -2186,13 +2452,12 @@ impl PersistentPlayout {
             };
         }
         let media_offset = gst::ClockTime::from_mseconds(media_offset_ms);
-        program
-            .decoder
-            .seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                media_offset,
-            )
-            .map_err(|error| EngineError::State(format!("program seek failed: {error}")))?;
+        if let Err(error) = program.decoder.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            media_offset,
+        ) {
+            return Err(EngineError::State(format!("program seek failed: {error}")));
+        }
         let running_time = self
             .pipeline
             .current_running_time()
@@ -2266,6 +2531,80 @@ impl PersistentPlayout {
                 });
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Applies the gain that matches `role` to every output variant. Programme
+    /// uses the loaded asset's stored measurement, per variant target; fallback
+    /// and live are unmeasured by contract and always carry 0 dB.
+    fn apply_variant_gain(&self, role: SourceRole) {
+        for variant in &self.variant_gains {
+            let milli_db = match role {
+                SourceRole::Program => self.program_measured_lufs_milli.map_or(0, |measured| {
+                    program_gain_milli_db(variant.target, measured)
+                }),
+                SourceRole::Fallback | SourceRole::Live => 0,
+            };
+            variant.gain.set_property(
+                "volume",
+                linear_volume(f64::from(milli_db) / 1_000.0 + LIMITER_HEADROOM_DB),
+            );
+            variant.applied_milli_db.store(milli_db, Ordering::Release);
+        }
+    }
+
+    /// Programme gain each output variant currently applies, in milli-dB, in
+    /// variant order. The fixed limiter headroom is not included.
+    pub fn variant_gain_milli_db(&self) -> Vec<i32> {
+        self.variant_gains
+            .iter()
+            .map(|variant| variant.applied_milli_db.load(Ordering::Acquire))
+            .collect()
+    }
+
+    /// Applies the pad change and waits for both selectors to report the new
+    /// source. The operation is not over when this returns, because a failed
+    /// switch is recovered by restoring the previous pads, or by releasing a
+    /// live request pad that may still be active.
+    fn apply_source_switch(
+        &self,
+        video_pad: &gst::Pad,
+        audio_pad: &gst::Pad,
+        role: SourceRole,
+    ) -> Result<(), EngineError> {
+        // The gain belongs to the source, not to the buffer, and a fixed gain
+        // needs no lookahead, so it changes before the pads do: the first
+        // buffer the newly active pad pushes already carries the gain that
+        // matches its content. Callers restore the previous role's gain when
+        // this fails and the pads are rolled back.
+        self.apply_variant_gain(role);
+        self.request_video_key_unit();
+        self.set_active_pads(video_pad, audio_pad)
+            .and_then(|()| self.wait_for_source(role, Duration::from_secs(2)))
+    }
+
+    /// Asks the video branch for a key frame that starts with the newly active
+    /// source. A receiver that begins decoding at a source change otherwise
+    /// waits for the encoder's next periodic key frame, up to one GOP, and
+    /// cannot decode anything carried in the meantime, captions included. The
+    /// request is pushed on the selector's src pad before the pads move, so it
+    /// is ordered after every frame that already left the selector and before
+    /// the first frame of the new source; `h264parse` re-inserts the SPS/PPS
+    /// pair with the key frame the encoder produces for it. Best effort: an
+    /// encoder that ignores the request keeps its periodic key frames and the
+    /// switch still completes.
+    fn request_video_key_unit(&self) {
+        let Some(pad) = self.video_selector.static_pad("src") else {
+            eprintln!("station media engine cannot request a key frame: no video selector src pad");
+            return;
+        };
+        let event = gst_video::DownstreamForceKeyUnitEvent::builder()
+            .timestamp(gst::ClockTime::NONE)
+            .all_headers(true)
+            .count(0)
+            .build();
+        if !pad.push_event(event) {
+            eprintln!("station media engine could not request a key frame for the switch");
         }
     }
 
@@ -3044,6 +3383,32 @@ fn install_file_program(
             element: "program-file-audio-output-queue",
             pad: "src",
         })?;
+    // GStreamer 1.28 gstinputselector.c gst_input_selector_eos_wait forwards
+    // EOS on its active sink pad even when a fallback is available. A finite
+    // scheduled recording may reach EOS before ReturnToSchedule, which would
+    // otherwise mark the shared egress terminal. Fence only EOS at both
+    // dynamic file-pad boundaries; SEGMENT, FLUSH, CAPS, current timestamps,
+    // all fallbacks/live, and encoding lifetime are preserved unchanged.
+    let _ = video_source_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        match info.data.as_ref() {
+            Some(gst::PadProbeData::Event(event))
+                if matches!(event.view(), gst::EventView::Eos(_)) =>
+            {
+                gst::PadProbeReturn::Drop
+            }
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
+    let _ = audio_source_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        match info.data.as_ref() {
+            Some(gst::PadProbeData::Event(event))
+                if matches!(event.view(), gst::EventView::Eos(_)) =>
+            {
+                gst::PadProbeReturn::Drop
+            }
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
     let video_ready = Arc::new(AtomicBool::new(false));
     let audio_ready = Arc::new(AtomicBool::new(false));
     let video_sink = video_decode_queue
@@ -3140,23 +3505,205 @@ fn wait_for_file_decode(
     }
 }
 
+/// Retires an outgoing file program without letting the running parent bin
+/// revive it.
+///
+/// A bin in PAUSED or PLAYING re-drives every unlocked child that is not in the
+/// bin's target state. Previously the branch was set to NULL while still
+/// unlocked, so a parent state pass during the next program's preparation drove
+/// the retiring elements back from NULL to PAUSED/PLAYING, and the elements
+/// were then disposed while live. Locking each element's state before the NULL
+/// transition removes the parent's ability to change it, and the retirement is
+/// only completed after every element confirms NULL.
+///
+/// Before touching the branch, both selectors must report an active pad and
+/// neither active pad may be one of the retiring request pads. Each retiring
+/// input-selector sink pad is then sent a local FlushStart so its inactive
+/// handler can quiesce it before unlink/release; no FlushStop and no shared
+/// egress/live/fallback flush is emitted.
 fn remove_file_program(
     pipeline: &gst::Pipeline,
     video_selector: &gst::Element,
     audio_selector: &gst::Element,
     program: &FileProgram,
-) {
+) -> Result<(), EngineError> {
+    // Normal control does not change the selectors' active pads from another
+    // thread. Require both active pads to be known and require each retiring
+    // pad to differ from the selector's actual active pad before locking or
+    // modifying the old branch. Otherwise a FlushStart would be aimed at a
+    // still-live input.
+    let (Some(active_video), Some(active_audio)) = (
+        video_selector.property::<Option<gst::Pad>>("active-pad"),
+        audio_selector.property::<Option<gst::Pad>>("active-pad"),
+    ) else {
+        return Err(EngineError::ProgramRetirement(
+            "outgoing program retirement requires both selectors to report an active pad"
+                .to_string(),
+        ));
+    };
+    if active_video == program.video_pad || active_audio == program.audio_pad {
+        return Err(EngineError::ProgramRetirement(format!(
+            "outgoing program is still the active selector pad (video active: {}, audio active: {})",
+            active_video.name(),
+            active_audio.name()
+        )));
+    }
+
+    let mut lock_failures = Vec::new();
+    for element in &program.elements {
+        if !element.set_locked_state(true) {
+            lock_failures.push(format!("{}: state could not be locked", element.name()));
+        }
+    }
+    if !lock_failures.is_empty() {
+        // Without the lock the parent can revive the branch after a NULL
+        // transition. Leave it attached and report rather than dispose an
+        // element the parent may still drive.
+        return Err(EngineError::ProgramRetirement(format!(
+            "outgoing program branch could not be locked: {}",
+            lock_failures.join("; ")
+        )));
+    }
+
+    // Send exactly one FlushStart directly to each retiring input-selector sink
+    // pad before the existing unlink. GStreamer's input-selector inactive
+    // handler handles this locally on the sink pad, so shared egress/live/
+    // fallback paths are not flushed and no FlushStop is emitted. A false
+    // return means the pad has not demonstrated quiescence; return here rather
+    // than unlink/release a possibly live pad.
+    let mut flush_failures = Vec::new();
+    for (selector_name, pad) in [("video", &program.video_pad), ("audio", &program.audio_pad)] {
+        if !pad.send_event(gst::event::FlushStart::new()) {
+            flush_failures.push(format!(
+                "{} selector sink pad {}: FlushStart was not accepted",
+                selector_name,
+                pad.name()
+            ));
+        }
+    }
+    if !flush_failures.is_empty() {
+        return Err(EngineError::ProgramRetirement(format!(
+            "outgoing program could not be quiesced with local FlushStart: {}",
+            flush_failures.join("; ")
+        )));
+    }
+
     let _ = program.video_source_pad.unlink(&program.video_pad);
     let _ = program.audio_source_pad.unlink(&program.audio_pad);
+
+    let cleanup_started = Instant::now();
+    let cleanup_budget = Duration::from_secs(5);
+    let mut last_failures = Vec::new();
+    let mut reached_null = false;
+    // Request NULL downstream-to-upstream while the locks prevent the parent
+    // from re-driving the retiring branch. Two bounded passes absorb a parent
+    // state pass that began before the lock took effect.
+    for _pass in 0..2 {
+        let mut pass_failures = Vec::new();
+        for element in program.elements.iter().rev() {
+            if let Err(error) = element.set_state(gst::State::Null) {
+                pass_failures.push(format!("{}: set NULL failed: {error:?}", element.name()));
+            }
+        }
+        for element in program.elements.iter().rev() {
+            let remaining = cleanup_budget.saturating_sub(cleanup_started.elapsed());
+            let timeout_ns = u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX);
+            let (result, current, pending) =
+                element.state(gst::ClockTime::from_nseconds(timeout_ns));
+            if !matches!(result, Ok(gst::StateChangeSuccess::Success))
+                || current != gst::State::Null
+                || pending != gst::State::VoidPending
+            {
+                pass_failures.push(format!(
+                    "{}: expected NULL, current {current:?}, pending {pending:?}, result {result:?}",
+                    element.name()
+                ));
+            }
+        }
+        if pass_failures.is_empty() {
+            reached_null = true;
+            break;
+        }
+        last_failures = pass_failures;
+        if cleanup_started.elapsed() >= cleanup_budget {
+            break;
+        }
+    }
+    if !reached_null {
+        // Do not remove an element that did not reach NULL: disposal would then
+        // free a live GObject while the parent may still reference it, which is
+        // the fault this path exists to prevent. The branch is already detached
+        // from both selectors, so it can no longer feed the output graph. The
+        // request pads are intentionally not released because stop was not
+        // verified.
+        return Err(EngineError::ProgramRetirement(format!(
+            "outgoing program branch did not reach NULL: {}",
+            last_failures.join("; ")
+        )));
+    }
+
+    // Release the request pads only after verified NULL and before removing
+    // elements. The earlier FlushStart was local to these sink pads; no
+    // FlushStop is sent and no selector setting is changed.
     video_selector.release_request_pad(&program.video_pad);
     audio_selector.release_request_pad(&program.audio_pad);
-    for element in &program.elements {
-        let _ = element.set_state(gst::State::Null);
-    }
-    wait_for_branch_elements_to_stop(&program.elements);
+
+    let mut removal_failures = Vec::new();
     for element in program.elements.iter().rev() {
-        let _ = pipeline.remove(element);
+        if let Err(error) = pipeline.remove(element) {
+            removal_failures.push(format!("{}: removal failed: {error}", element.name()));
+        }
     }
+    if removal_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(EngineError::ProgramRetirement(format!(
+            "outgoing program branch could not be removed: {}",
+            removal_failures.join("; ")
+        )))
+    }
+}
+
+/// Preserves the primary load failure while making a failed teardown of the
+/// candidate branch visible instead of dropping it silently.
+fn retirement_context(primary: EngineError, retirement: Result<(), EngineError>) -> EngineError {
+    match retirement {
+        Ok(()) => primary,
+        Err(retirement) => EngineError::ProgramRetirement(format!(
+            "load failed with {primary:?}; candidate branch retirement also failed: {retirement:?}"
+        )),
+    }
+}
+
+fn install_switch_event_fence(
+    selector: &gst::Element,
+    label: &str,
+    fence: &Arc<SwitchEventFence>,
+) -> Result<(), EngineError> {
+    let pad = selector
+        .static_pad("src")
+        .ok_or_else(|| EngineError::State(format!("{label} has no src pad")))?;
+    let fence = Arc::clone(fence);
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        let Some(event) = info.event() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if !matches!(
+            event.view(),
+            gst::EventView::StreamStart(_) | gst::EventView::StreamCollection(_)
+        ) {
+            return gst::PadProbeReturn::Ok;
+        }
+        if fence.armed.load(Ordering::Relaxed) {
+            fence.absorbed.fetch_add(1, Ordering::Relaxed);
+            return gst::PadProbeReturn::Drop;
+        }
+        // Outside the fence the event is forwarded: it belongs to a replay wave
+        // that arrived after the switch completed. Forwarding is silent on
+        // purpose, because the channel worker requires a clean stderr.
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
 }
 
 fn wait_for_branch_elements_to_stop(elements: &[gst::Element]) {
@@ -4127,9 +4674,23 @@ fn bounded_queue(name: impl Into<gst::glib::GString>) -> Result<gst::Element, En
         .map_err(|error| build_error("queue", error))
 }
 
+fn linear_volume(decibels: f64) -> f64 {
+    10f64.powf(decibels / 20.0)
+}
+
+/// Programme gain for one variant, in milli-dB, from the stored measurement.
+/// A difference outside the gain element's range is a data fault, so it is
+/// clamped rather than allowed to saturate the property silently.
+fn program_gain_milli_db(target: LoudnessTarget, measured_milli_lufs: i32) -> i32 {
+    (target.milli_lufs() - measured_milli_lufs)
+        .clamp(-MAX_PROGRAM_GAIN_MILLI_DB, MAX_PROGRAM_GAIN_MILLI_DB)
+}
+
+/// Caps for the loudness stage. F32LE is the only format the shipped limiter
+/// accepts, and the variant keeps the 192 kHz working rate the normalizer used.
 fn loudness_input_caps(name: impl Into<gst::glib::GString>) -> Result<gst::Element, EngineError> {
     let caps = gst::Caps::builder("audio/x-raw")
-        .field("format", "F64LE")
+        .field("format", "F32LE")
         .field("layout", "interleaved")
         .field("rate", 192_000_i32)
         .field("channels", 2_i32)
@@ -4186,13 +4747,24 @@ fn build_loudness_variant(
         contract.mux.transport_bitrate_bps,
         contract.mux.packet_size_bytes
     );
-    let normalizer = gst::ElementFactory::make("audioloudnorm")
-        .name(format!("{prefix}-normalizer"))
-        .property("loudness-target", target.as_lufs())
-        .property("max-true-peak", -2.0_f64)
-        .property("loudness-range-target", 7.0_f64)
+    // The programme gain is fixed for the whole asset, so it can be applied
+    // before the limiter without a lookahead. The gain element starts at the
+    // limiter's headroom alone: zero programme gain, net unity through the
+    // trim below, which is what fallback and live always carry.
+    let gain = gst::ElementFactory::make("volume")
+        .name(format!("{prefix}-gain"))
+        .property("volume", linear_volume(LIMITER_HEADROOM_DB))
         .build()
-        .map_err(|error| build_error("audioloudnorm", error))?;
+        .map_err(|error| build_error("volume", error))?;
+    let limiter = gst::ElementFactory::make("rglimiter")
+        .name(format!("{prefix}-limiter"))
+        .build()
+        .map_err(|error| build_error("rglimiter", error))?;
+    let headroom = gst::ElementFactory::make("volume")
+        .name(format!("{prefix}-headroom"))
+        .property("volume", linear_volume(-LIMITER_HEADROOM_DB))
+        .build()
+        .map_err(|error| build_error("volume", error))?;
     let audio_output_caps = audio_caps_filter(format!("{prefix}-output-caps"), profile)?;
     let mux = gst::ElementFactory::make("mpegtsmux")
         .name(format!("{prefix}-mux"))
@@ -4226,7 +4798,10 @@ fn build_loudness_variant(
         audio_convert_in: element("audioconvert", format!("{prefix}-convert-in"))?,
         audio_resample_in: element("audioresample", format!("{prefix}-resample-in"))?,
         audio_input_caps: loudness_input_caps(format!("{prefix}-input-caps"))?,
-        normalizer,
+        loudness_target: target,
+        gain,
+        limiter,
+        headroom,
         audio_convert_out: element("audioconvert", format!("{prefix}-convert-out"))?,
         audio_resample_out: element("audioresample", format!("{prefix}-resample-out"))?,
         audio_output_caps,
@@ -4820,6 +5395,42 @@ mod tests {
         assert!(
             !final_path.exists(),
             "abort-owned Failed must not leave a sealed orphan"
+        );
+    }
+
+    #[test]
+    fn programme_gain_clamps_at_both_ends_of_the_gain_range() {
+        const STREAMING_MILLI: i32 = LoudnessTarget::STREAMING.milli_lufs();
+        const CABLE_MILLI: i32 = LoudnessTarget::CABLE.milli_lufs();
+
+        // Inside the range the gain is the plain difference between the target
+        // and the measurement.
+        assert_eq!(
+            program_gain_milli_db(LoudnessTarget::STREAMING, -30_500),
+            14_500
+        );
+        assert_eq!(program_gain_milli_db(LoudnessTarget::CABLE, CABLE_MILLI), 0);
+
+        // A measurement 44 LU below the target asks for more gain than the
+        // engine allows, and one 24 LU above it asks for less.
+        assert_eq!(
+            program_gain_milli_db(LoudnessTarget::STREAMING, -60_000),
+            MAX_PROGRAM_GAIN_MILLI_DB
+        );
+        assert_eq!(
+            program_gain_milli_db(LoudnessTarget::CABLE, 0),
+            -MAX_PROGRAM_GAIN_MILLI_DB
+        );
+
+        // Exactly at each bound the value passes through unchanged rather than
+        // being pulled inside it.
+        assert_eq!(
+            program_gain_milli_db(LoudnessTarget::STREAMING, STREAMING_MILLI - 20_000),
+            MAX_PROGRAM_GAIN_MILLI_DB
+        );
+        assert_eq!(
+            program_gain_milli_db(LoudnessTarget::STREAMING, STREAMING_MILLI + 20_000),
+            -MAX_PROGRAM_GAIN_MILLI_DB
         );
     }
 }

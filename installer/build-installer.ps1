@@ -91,9 +91,11 @@ $contract = Join-Path $PSScriptRoot 'verify-contract.ps1'
 $innoScript = Join-Path $PSScriptRoot 'TownLightStation.iss'
 $operatorRoot = Join-Path $repository 'web\operator'
 $cargoWrapper = Join-Path $repository 'scripts\invoke-cargo.ps1'
-$installerName = 'TownLight-Station-0.1.0.14-x64-setup.exe'
+$installerName = 'TownLight-Station-0.1.0.16-x64-setup.exe'
 $publishedInstaller = Join-Path $outputDirectory $installerName
 $publishedManifest = Join-Path $outputDirectory 'candidate-manifest.json'
+$packageVersion = '0.1.0.16'
+$publishedProvenance = Join-Path $outputDirectory 'BUILD-PROVENANCE.txt'
 
 function Get-CanonicalPath([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { throw "Path does not exist: $Path" }
@@ -458,7 +460,27 @@ try {
     $signedInnoArgs = @()
     if ($UseSignedGStreamer) { $signedInnoArgs = @('/DUseSignedGStreamer') }
 
-    & $InnoCompiler "/DSourceCommit=$sourceCommit" "/DStationdPath=$stationd" "/DChannelWorkerPath=$channelWorker" "/DNasPublisherPath=$nasPublisher" "/DAutomationLaunchHelperPath=$automationLaunchHelper" "/DStationUpdaterPath=$stationUpdater" "/DStationdSha256=$stationdHash" "/DChannelWorkerSha256=$workerHash" "/DNasPublisherSha256=$nasPublisherHash" "/DAutomationLaunchHelperSha256=$automationLaunchHelperHash" "/DStationUpdaterSha256=$updaterHash" "/DStationdSize=$stationdSize" "/DChannelWorkerSize=$workerSize" "/DNasPublisherSize=$nasPublisherSize" "/DAutomationLaunchHelperSize=$automationLaunchHelperSize" "/DStationUpdaterSize=$updaterSize" "/DGStreamerInstaller=$GStreamerInstaller" "/DCaptionDecoderPath=$captionDecoder" "/DCaptionDecoderLicensePath=$captionDecoderLicense" "/DCaptionDecoderArchiveSha256=$captionDecoderArchiveHash" "/DCaptionDecoderSha256=$captionDecoderHash" "/DCaptionDecoderSize=$expectedCaptionDecoderSize" "/DCaptionDecoderLicenseSha256=$captionDecoderLicenseHash" "/DCaptionDecoderLicenseSize=$expectedCaptionDecoderLicenseSize" "/DTSDuckRuntimeArchive=$TSDuckRuntimeArchive" "/DTSDuckRuntimeSha256=$tsduckRuntimeArchiveHash" "/DTSDuckVersion=$($tsduckPin.version)" "/DTSDuckSourceUrl=$($tsduckPin.source_url)" "/DTSDuckArchiveName=$($tsduckPin.archive_name)" "/DOutputDirectory=$releaseRunDirectory" @signedInnoArgs $innoScript
+    # The setup carries its own build identity. Generate the file before the compile so it
+    # rides inside the installer, and publish the same bytes next to the installer.
+    New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+    $sourceRef = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_REF)) { $env:GITHUB_REF } else { 'local' }
+    $workflowRun = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_RUN_ID)) { $env:GITHUB_RUN_ID } else { 'local' }
+    $provenanceText = @(
+        'product: CivicCast Lite'
+        "package_version: $packageVersion"
+        "source_commit: $sourceCommit"
+        "source_ref: $sourceRef"
+        'build_platform: Windows x64'
+        "build_timestamp_utc: $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+        "build_workflow_run: $workflowRun"
+    ) -join "`n"
+    [IO.File]::WriteAllText($publishedProvenance, $provenanceText + "`n", (New-Object Text.UTF8Encoding($false)))
+    $writtenCommit = ((Get-Content -LiteralPath $publishedProvenance | Where-Object { $_ -like 'source_commit: *' }) -replace '^source_commit: ', '')
+    if (-not [string]::Equals($writtenCommit, $sourceCommit, [StringComparison]::Ordinal)) {
+        throw 'BUILD-PROVENANCE.txt does not record the build commit.'
+    }
+
+    & $InnoCompiler "/DSourceCommit=$sourceCommit" "/DProvenancePath=$publishedProvenance" "/DStationdPath=$stationd" "/DChannelWorkerPath=$channelWorker" "/DNasPublisherPath=$nasPublisher" "/DAutomationLaunchHelperPath=$automationLaunchHelper" "/DStationUpdaterPath=$stationUpdater" "/DStationdSha256=$stationdHash" "/DChannelWorkerSha256=$workerHash" "/DNasPublisherSha256=$nasPublisherHash" "/DAutomationLaunchHelperSha256=$automationLaunchHelperHash" "/DStationUpdaterSha256=$updaterHash" "/DStationdSize=$stationdSize" "/DChannelWorkerSize=$workerSize" "/DNasPublisherSize=$nasPublisherSize" "/DAutomationLaunchHelperSize=$automationLaunchHelperSize" "/DStationUpdaterSize=$updaterSize" "/DGStreamerInstaller=$GStreamerInstaller" "/DCaptionDecoderPath=$captionDecoder" "/DCaptionDecoderLicensePath=$captionDecoderLicense" "/DCaptionDecoderArchiveSha256=$captionDecoderArchiveHash" "/DCaptionDecoderSha256=$captionDecoderHash" "/DCaptionDecoderSize=$expectedCaptionDecoderSize" "/DCaptionDecoderLicenseSha256=$captionDecoderLicenseHash" "/DCaptionDecoderLicenseSize=$expectedCaptionDecoderLicenseSize" "/DTSDuckRuntimeArchive=$TSDuckRuntimeArchive" "/DTSDuckRuntimeSha256=$tsduckRuntimeArchiveHash" "/DTSDuckVersion=$($tsduckPin.version)" "/DTSDuckSourceUrl=$($tsduckPin.source_url)" "/DTSDuckArchiveName=$($tsduckPin.archive_name)" "/DOutputDirectory=$releaseRunDirectory" @signedInnoArgs $innoScript
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
     $stagedInstaller = Join-Path $releaseRunDirectory $installerName
     if (-not (Test-Path -LiteralPath $stagedInstaller -PathType Leaf)) { throw "Expected installer was not produced: $stagedInstaller" }
@@ -466,7 +488,7 @@ try {
 
     $manifest = [ordered]@{
         product = 'TownLight Station'
-        version = '0.1.0.14'
+        version = $packageVersion
         source_commit = $sourceCommit
         installer = $installerName
         installer_sha256 = $stagedInstallerHash

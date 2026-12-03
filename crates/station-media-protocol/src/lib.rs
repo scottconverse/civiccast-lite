@@ -76,8 +76,15 @@ impl<'de> Deserialize<'de> for LoudnessTarget {
 pub const MAX_FRAME_BYTES: usize = 65_536;
 // Scheduled-recording capture is a separate, bounded worker capability, so
 // mixed pre-v12 workers fail closed on the control pipe.
+// v13 carries the asset's stored loudness measurement on `LoadAsset`, so the
+// worker can set each output variant's programme gain. The field is required
+// and this is a matched release: a pre-v13 orchestrator or worker fails closed
+// on the control pipe rather than loading an asset at the wrong level.
+// v14 adds an explicit indexed-resume derivative to the worker protocol. The
+// command is additive, but mixed pre-v14 binaries must still fail closed rather
+// than interpreting a TS resume without the verified derivative.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
-    major: 12,
+    major: 14,
     minor: 0,
 };
 
@@ -526,6 +533,17 @@ pub enum ChannelCommand {
     LoadAsset {
         asset_id: String,
         media_path: String,
+        /// The asset's stored, passing loudness measurement in milli-LUFS.
+        /// `None` covers an absent, failed or unchecked gate; the worker then
+        /// plays the asset at 0 dB rather than guessing a gain. The field is
+        /// required so a pre-v13 orchestrator cannot silently load at 0 dB.
+        measured_lufs_milli: Option<i32>,
+    },
+    PrepareIndexedResume {
+        asset_id: String,
+        media_path: String,
+        sha256: String,
+        size_bytes: u64,
     },
     TakeAsset {
         asset_id: String,
@@ -674,6 +692,9 @@ pub enum WorkerEvent {
         authority_revision: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deactivation: Option<WorkerFallbackToneDeactivation>,
+    },
+    IndexedResumePreparationPending {
+        asset_id: String,
     },
     CommandRejected {
         command_id: String,
@@ -834,6 +855,24 @@ mod tests {
             },
         };
         assert!(encode_command_frame(&command).is_ok());
+    }
+
+    #[test]
+    fn round_trips_prepare_indexed_resume_command() {
+        let command = CommandEnvelope {
+            version: PROTOCOL_VERSION,
+            channel_id: "channel-1".into(),
+            command_id: "prepare-index-1".into(),
+            expected_sequence: 4,
+            command: ChannelCommand::PrepareIndexedResume {
+                asset_id: "asset-1".into(),
+                media_path: "asset-1.indexed.ts".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 188,
+            },
+        };
+        let decoded = decode_command_frame(&encode_command_frame(&command).unwrap()).unwrap();
+        assert_eq!(decoded, command);
     }
 }
 
@@ -1681,20 +1720,14 @@ pub fn decode_event_frame(frame: &[u8]) -> Result<WorkerEventEnvelope, ProtocolE
     validate_decoded_event(&event, true)
 }
 
-/// Decodes an event persisted in the durable worker journal.
-///
-/// IPC remains strict to the current protocol major. Journals may contain the
-/// immediately previous major because their immutable history outlives one
-/// worker binary; the event shape remains backward-compatible and still goes
-/// through every current field validator. No older or future major is accepted.
+/// Persisted reader compatibility: explicit v12 and v13 on disk, plus the current live major.
+/// Live IPC accepts the current major only. v13+ persisted fallback-tone audit must be complete.
 pub fn decode_persisted_event_frame(frame: &[u8]) -> Result<WorkerEventEnvelope, ProtocolError> {
     let event: WorkerEventEnvelope = decode_frame(frame)?;
-    let previous_major = PROTOCOL_VERSION.major.checked_sub(1);
-    if event.version.major != PROTOCOL_VERSION.major && Some(event.version.major) != previous_major
-    {
+    if !matches!(event.version.major, 12 | 13) && event.version.major != PROTOCOL_VERSION.major {
         return Err(ProtocolError::UnsupportedMajor(event.version.major));
     }
-    validate_decoded_event(&event, event.version.major == PROTOCOL_VERSION.major)
+    validate_decoded_event(&event, event.version.major != 12)
 }
 
 fn validate_decoded_event(

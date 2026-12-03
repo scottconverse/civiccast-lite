@@ -5,14 +5,114 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gst::prelude::*;
 use gstreamer as gst;
 use station_ingest::{
-    IngestOutcome, IngestWorker, TranscodeOutcome, TranscodeWorker, WatchFolderMonitor,
-    pending_job, pending_job_with_source,
+    IndexedResumeOutcome, IndexedResumeWorker, IngestOutcome, IngestWorker, TranscodeOutcome,
+    TranscodeWorker, WatchFolderMonitor, pending_job, pending_job_with_source,
 };
 use station_media_lifecycle::{
     IngestJobStatus, IngestSourceKind, TranscodeJobStatus, WatchFolderConfig,
 };
-use station_schedule::AssetReadiness;
-use station_storage::StationStore;
+use station_schedule::{AssetReadiness, MediaAsset};
+use station_storage::{IndexedResumeRecord, StationStore};
+
+#[test]
+fn indexed_resume_worker_rebuilds_missing_and_corrupt_derivatives_under_same_asset() {
+    use std::io::{Read, Seek, Write};
+
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let database = root.join("station.db");
+    let source = root.join("programme.ts");
+    let resume_root = root.join("media-indexed-resume");
+    generate_fixture(&source);
+    let stored = station_media_assets::ingest_media(&source, root.join("library")).unwrap();
+    let store = StationStore::open(&database).unwrap();
+    let asset = MediaAsset {
+        asset_id: stored.asset_id.clone(),
+        media_path: stored.stored_path.to_string_lossy().into_owned(),
+        duration_ms: 3_000,
+        readiness: AssetReadiness::Ready,
+    };
+    store.put_media_asset(&asset).unwrap();
+    let worker = IndexedResumeWorker::new(&database);
+    assert!(worker.run_once().unwrap().is_empty());
+    let original = station_media_assets::derive_indexed_resume(
+        &asset.media_path,
+        &resume_root,
+        &asset.asset_id,
+    )
+    .unwrap();
+    let original = IndexedResumeRecord {
+        asset_id: asset.asset_id.clone(),
+        media_path: original.media_path.to_string_lossy().into_owned(),
+        sha256: original.sha256,
+        size_bytes: original.size_bytes,
+    };
+    store.record_indexed_resume_ready(&original, 1).unwrap();
+    let assert_repaired = |old: &IndexedResumeRecord| {
+        assert_eq!(
+            worker.run_once().unwrap(),
+            vec![IndexedResumeOutcome::Ready {
+                asset_id: asset.asset_id.clone()
+            }]
+        );
+        let replacement = store.read_indexed_resume(&asset.asset_id).unwrap().unwrap();
+        assert_ne!(replacement.sha256, old.sha256);
+        assert_eq!(
+            store.read_media_asset(&asset.asset_id).unwrap(),
+            Some(asset.clone())
+        );
+        assert!(worker.run_once().unwrap().is_empty());
+        replacement
+    };
+
+    store
+        .request_indexed_resume_repair(&asset.asset_id, &original.sha256)
+        .unwrap();
+    assert_eq!(
+        worker.run_once().unwrap(),
+        vec![IndexedResumeOutcome::Ready {
+            asset_id: asset.asset_id.clone()
+        }]
+    );
+    assert_eq!(
+        store.read_indexed_resume(&asset.asset_id).unwrap(),
+        Some(original.clone())
+    );
+    fs::remove_file(&original.media_path).unwrap();
+    store
+        .request_indexed_resume_repair(&asset.asset_id, "")
+        .unwrap();
+    let replacement = assert_repaired(&original);
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&replacement.media_path)
+        .unwrap();
+    let mut head = [0];
+    file.read_exact(&mut head).unwrap();
+    head[0] ^= 0x01;
+    file.rewind().unwrap();
+    file.write_all(&head).unwrap();
+    drop(file);
+    assert!(
+        store
+            .read_indexed_resume(&asset.asset_id)
+            .unwrap()
+            .is_some()
+    );
+    store
+        .request_indexed_resume_repair(&asset.asset_id, &original.sha256)
+        .unwrap();
+    assert!(worker.run_once().unwrap().is_empty());
+    store
+        .request_indexed_resume_repair(&asset.asset_id, &replacement.sha256)
+        .unwrap();
+    assert_repaired(&replacement);
+
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
 
 #[test]
 fn publishes_only_a_verified_canonical_derivative_after_durable_handoff() {

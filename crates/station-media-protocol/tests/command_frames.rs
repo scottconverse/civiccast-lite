@@ -97,8 +97,9 @@ fn round_trips_scheduled_take_command_and_on_air_event() {
 #[test]
 fn protocol_requires_the_scheduled_recording_capability_major() {
     // A worker that cannot enforce the independent bounded scheduled-recording
-    // contract must not participate in a mixed-version station.
-    assert_eq!(PROTOCOL_VERSION.major, 12);
+    // contract, or that loads assets without their stored loudness measurement,
+    // must not participate in a mixed-version station.
+    assert_eq!(PROTOCOL_VERSION.major, 14);
 }
 
 fn fallback_tone() -> WorkerFallbackTone {
@@ -167,9 +168,9 @@ fn current_major_requires_complete_fallback_tone_audit_fields() {
 }
 
 #[test]
-fn immediately_prior_persisted_major_may_omit_fallback_tone_audit_fields() {
+fn retired_v12_persisted_major_may_omit_fallback_tone_audit_fields() {
     let mut legacy = fallback_tone_activation_event();
-    legacy.version.major -= 1;
+    legacy.version.major = 12;
     if let WorkerEvent::FallbackToneActivated {
         tone,
         activated_at_monotonic_ms,
@@ -184,6 +185,26 @@ fn immediately_prior_persisted_major_may_omit_fallback_tone_audit_fields() {
     frame.extend_from_slice(&payload);
 
     assert_eq!(decode_persisted_event_frame(&frame).unwrap(), legacy);
+}
+
+#[test]
+fn v13_persisted_major_requires_fallback_tone_audit_fields() {
+    let mut legacy = fallback_tone_activation_event();
+    legacy.version.major = 13;
+    if let WorkerEvent::FallbackToneActivated {
+        tone,
+        activated_at_monotonic_ms,
+        ..
+    } = &mut legacy.event
+    {
+        *tone = None;
+        *activated_at_monotonic_ms = None;
+    }
+    let payload = serde_json::to_vec(&legacy).unwrap();
+    let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+
+    assert!(decode_persisted_event_frame(&frame).is_err());
 }
 
 #[test]
@@ -645,6 +666,7 @@ fn round_trips_asset_load_and_take_commands() {
         ChannelCommand::LoadAsset {
             asset_id: "a".repeat(64),
             media_path: r"C:\ProgramData\TownLight Station\media\asset.ts".into(),
+            measured_lufs_milli: Some(-23_400),
         },
         ChannelCommand::TakeAsset {
             asset_id: "a".repeat(64),

@@ -1,12 +1,16 @@
+mod indexed_resume_identity;
+mod indexed_resume_verifier;
 mod on_air_publisher;
 mod youtube_publish_worker;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use indexed_resume_identity::{VerifiedIndexedResume, verify_indexed_resume_file};
+use indexed_resume_verifier::{PendingPreparation, PrepPoll, PreparationIdentity};
 use station_media_engine::{
     ConfiguredTransportOutput, MpegTsMuxContract, OutputCaptureRequest, OutputCaptureStatus,
     PersistentPlayout, ScheduledRecordingCaptureRequest, ScheduledRecordingCaptureStatus,
@@ -47,6 +51,15 @@ struct LiveBufferHealth {
     last_buffer_counts: Option<(u64, u64)>,
     stalled_since_milliseconds: Option<u64>,
     consecutive_stalls: u8,
+}
+
+struct LoadedAsset {
+    asset_id: String,
+    media_path: PathBuf,
+    measured_lufs_milli: Option<i32>,
+    indexed_resume: Option<VerifiedIndexedResume>,
+    program_started: bool,
+    pending_preparation: Option<PendingPreparation>,
 }
 
 enum LiveBufferStatus {
@@ -1039,6 +1052,65 @@ fn scheduled_recording_terminal_event(
     }
 }
 
+fn is_mpeg_ts_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ts"))
+}
+
+fn indexed_resume_for_take(
+    loaded: &LoadedAsset,
+    media_offset_ms: u64,
+) -> Result<Option<&VerifiedIndexedResume>, ()> {
+    if media_offset_ms == 0 || !is_mpeg_ts_path(&loaded.media_path) {
+        return Ok(None);
+    }
+    loaded.indexed_resume.as_ref().map(Some).ok_or(())
+}
+
+fn take_loaded_program(
+    command: &CommandEnvelope,
+    media: &mut PersistentPlayout,
+    loaded: &LoadedAsset,
+    media_offset_ms: u64,
+) -> Result<(), WorkerEvent> {
+    match indexed_resume_for_take(loaded, media_offset_ms) {
+        Err(()) => Err(rejection(
+            command,
+            "indexed_resume_unavailable",
+            "An indexed-resume derivative is required for a nonzero MPEG-TS start.",
+        )),
+        Ok(None) => media.take_program_at(media_offset_ms).map_err(|error| {
+            rejection(
+                command,
+                "take_failed",
+                &format!("The asset could not be taken on air: {error:?}"),
+            )
+        }),
+        Ok(Some(resume)) => {
+            if let Err(error) = verify_indexed_resume_file(resume) {
+                return Err(rejection(
+                    command,
+                    "indexed_resume_unavailable",
+                    &format!("The indexed-resume derivative is unavailable: {error}"),
+                ));
+            }
+            media
+                .take_verified_resume_program_at(
+                    &resume.media_path,
+                    loaded.measured_lufs_milli,
+                    media_offset_ms,
+                )
+                .map_err(|error| {
+                    rejection(
+                        command,
+                        "indexed_resume_unavailable",
+                        &format!("The indexed MPEG-TS resume could not be taken: {error:?}"),
+                    )
+                })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decide_event(
     command: &CommandEnvelope,
@@ -1046,7 +1118,7 @@ fn decide_event(
     next_sequence: u64,
     monotonic_milliseconds: u64,
     media: &mut PersistentPlayout,
-    loaded_asset: &mut Option<String>,
+    loaded_asset: &mut Option<LoadedAsset>,
     live_state: &mut Option<LiveState>,
     bootstrap: &WorkerBootstrapEnvelope,
     worker_instance_id: &str,
@@ -1243,9 +1315,17 @@ fn decide_event(
         ChannelCommand::LoadAsset {
             asset_id,
             media_path,
-        } => match media.load_asset(asset_id, media_path) {
+            measured_lufs_milli,
+        } => match media.load_asset_with_loudness(asset_id, media_path, *measured_lufs_milli) {
             Ok(()) => {
-                *loaded_asset = Some(asset_id.clone());
+                *loaded_asset = Some(LoadedAsset {
+                    asset_id: asset_id.clone(),
+                    media_path: PathBuf::from(media_path),
+                    measured_lufs_milli: *measured_lufs_milli,
+                    indexed_resume: None,
+                    program_started: false,
+                    pending_preparation: None,
+                });
                 (
                     WorkerEvent::AssetLoaded {
                         asset_id: asset_id.clone(),
@@ -1262,6 +1342,123 @@ fn decide_event(
                 false,
             ),
         },
+        ChannelCommand::PrepareIndexedResume {
+            asset_id,
+            media_path,
+            sha256,
+            size_bytes,
+        } => {
+            let Some(loaded) = loaded_asset.as_mut() else {
+                return (
+                    rejection(
+                        command,
+                        "asset_not_loaded",
+                        "The requested asset is not loaded in this channel worker.",
+                    ),
+                    false,
+                );
+            };
+            if loaded.asset_id.as_str() != asset_id.as_str() {
+                return (
+                    rejection(
+                        command,
+                        "asset_not_loaded",
+                        "The requested asset is not loaded in this channel worker.",
+                    ),
+                    false,
+                );
+            }
+            if !is_mpeg_ts_path(&loaded.media_path) {
+                return (
+                    rejection(
+                        command,
+                        "indexed_resume_unavailable",
+                        "Indexed resume is only available for canonical MPEG-TS assets.",
+                    ),
+                    false,
+                );
+            }
+
+            let requested = PreparationIdentity {
+                asset_id: asset_id.clone(),
+                media_path: PathBuf::from(media_path),
+                sha256: sha256.clone(),
+                size_bytes: *size_bytes,
+            };
+
+            // Poll only if we already have an *exactly* matching pending job. A
+            // different-identity pending job is dropped below (Drop cancels the
+            // worker) rather than reused.
+            let polled = loaded
+                .pending_preparation
+                .as_mut()
+                .filter(|pending| pending.identity().matches(&requested))
+                .map(PendingPreparation::poll);
+
+            match polled {
+                Some(PrepPoll::Pending) => {
+                    return (
+                        WorkerEvent::IndexedResumePreparationPending {
+                            asset_id: loaded.asset_id.clone(),
+                        },
+                        false,
+                    );
+                }
+                Some(PrepPoll::Completed(Ok(resume))) => {
+                    loaded.pending_preparation = None;
+                    loaded.indexed_resume = Some(resume);
+                    return (
+                        WorkerEvent::AssetLoaded {
+                            asset_id: loaded.asset_id.clone(),
+                        },
+                        false,
+                    );
+                }
+                Some(PrepPoll::Completed(Err(error))) => {
+                    loaded.pending_preparation = None;
+                    loaded.indexed_resume = None;
+                    return (
+                        rejection(
+                            command,
+                            "indexed_resume_unavailable",
+                            &format!("The indexed-resume derivative is unavailable: {error}"),
+                        ),
+                        false,
+                    );
+                }
+                None => {}
+            }
+
+            // Identity mismatch (or no pending job): drop any stale pending work
+            // before we spawn the fresh verifier.
+            if loaded.pending_preparation.is_some() {
+                loaded.pending_preparation = None;
+            }
+
+            loaded.indexed_resume = None;
+            match indexed_resume_verifier::spawn(requested) {
+                Ok(pending) => {
+                    loaded.pending_preparation = Some(pending);
+                    (
+                        WorkerEvent::IndexedResumePreparationPending {
+                            asset_id: loaded.asset_id.clone(),
+                        },
+                        false,
+                    )
+                }
+                Err(error) => {
+                    loaded.indexed_resume = None;
+                    (
+                        rejection(
+                            command,
+                            "indexed_resume_unavailable",
+                            &format!("Could not start the indexed-resume verifier: {error}"),
+                        ),
+                        false,
+                    )
+                }
+            }
+        }
         ChannelCommand::TakeAsset {
             asset_id,
             media_offset_ms,
@@ -1275,7 +1472,10 @@ fn decide_event(
                     ),
                     false,
                 )
-            } else if loaded_asset.as_deref() != Some(asset_id.as_str()) {
+            } else if !loaded_asset
+                .as_ref()
+                .is_some_and(|loaded| loaded.asset_id.as_str() == asset_id.as_str())
+            {
                 (
                     rejection(
                         command,
@@ -1285,22 +1485,25 @@ fn decide_event(
                     false,
                 )
             } else {
-                match media.take_program_at(*media_offset_ms) {
-                    Ok(()) => (
-                        WorkerEvent::OnAirChanged {
-                            source_kind: "asset".into(),
-                            source_id: asset_id.clone(),
-                        },
-                        false,
-                    ),
-                    Err(error) => (
-                        rejection(
-                            command,
-                            "take_failed",
-                            &format!("The asset could not be taken on air: {error:?}"),
-                        ),
-                        false,
-                    ),
+                let take_result = {
+                    let loaded = loaded_asset.as_ref().expect("the loaded asset was checked");
+                    take_loaded_program(command, media, loaded, *media_offset_ms)
+                };
+                match take_result {
+                    Ok(()) => {
+                        loaded_asset
+                            .as_mut()
+                            .expect("the loaded asset was checked")
+                            .program_started = true;
+                        (
+                            WorkerEvent::OnAirChanged {
+                                source_kind: "asset".into(),
+                                source_id: asset_id.clone(),
+                            },
+                            false,
+                        )
+                    }
+                    Err(event) => (event, false),
                 }
             }
         }
@@ -1320,7 +1523,10 @@ fn decide_event(
                     ),
                     false,
                 )
-            } else if loaded_asset.as_deref() != Some(asset_id.as_str()) {
+            } else if !loaded_asset
+                .as_ref()
+                .is_some_and(|loaded| loaded.asset_id.as_str() == asset_id.as_str())
+            {
                 (
                     rejection(
                         command,
@@ -1330,8 +1536,16 @@ fn decide_event(
                     false,
                 )
             } else {
-                match media.take_program_at(*media_offset_ms) {
+                let take_result = {
+                    let loaded = loaded_asset.as_ref().expect("the loaded asset was checked");
+                    take_loaded_program(command, media, loaded, *media_offset_ms)
+                };
+                match take_result {
                     Ok(()) => {
+                        loaded_asset
+                            .as_mut()
+                            .expect("the loaded asset was checked")
+                            .program_started = true;
                         let actual_on_air_at_unix_ms =
                             actual_on_air_at_unix_ms().unwrap_or_else(|error| {
                                 fatal(11, "capture the actual on-air wall time", &error)
@@ -1349,14 +1563,7 @@ fn decide_event(
                             false,
                         )
                     }
-                    Err(error) => (
-                        rejection(
-                            command,
-                            "take_failed",
-                            &format!("The asset could not be taken on air: {error:?}"),
-                        ),
-                        false,
-                    ),
+                    Err(event) => (event, false),
                 }
             }
         }
@@ -2083,11 +2290,32 @@ fn decide_event(
                 LiveReturnTarget::Program {
                     asset_id,
                     media_offset_ms,
-                } if loaded_asset.as_deref() == Some(asset_id.as_str()) => (
-                    media.take_program_at(*media_offset_ms),
-                    "asset",
-                    asset_id.clone(),
-                ),
+                } if loaded_asset
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.asset_id.as_str() == asset_id.as_str()) =>
+                {
+                    let already_started = loaded_asset
+                        .as_ref()
+                        .is_some_and(|loaded| loaded.program_started);
+                    if already_started {
+                        (
+                            media.take_program_at(*media_offset_ms),
+                            "asset",
+                            asset_id.clone(),
+                        )
+                    } else {
+                        let take_result = {
+                            let loaded = loaded_asset
+                                .as_ref()
+                                .expect("the scheduled handback asset was checked");
+                            take_loaded_program(command, media, loaded, *media_offset_ms)
+                        };
+                        match take_result {
+                            Ok(()) => (Ok(()), "asset", asset_id.clone()),
+                            Err(event) => return (event, false),
+                        }
+                    }
+                }
                 LiveReturnTarget::Program { .. } => {
                     return (
                         rejection(
@@ -2105,6 +2333,11 @@ fn decide_event(
                         .as_mut()
                         .expect("the live state remains present")
                         .mark_returned();
+                    if source_kind == "asset" {
+                        if let Some(loaded) = loaded_asset.as_mut() {
+                            loaded.program_started = true;
+                        }
+                    }
                     (
                         WorkerEvent::LiveReturned {
                             session_id: session_id.clone(),
@@ -2455,5 +2688,57 @@ mod tests {
             }));
         }
         assert_ne!(first, second);
+    }
+
+    fn loaded_ts_asset(indexed_resume: Option<VerifiedIndexedResume>) -> LoadedAsset {
+        LoadedAsset {
+            asset_id: "asset-1".into(),
+            media_path: PathBuf::from("asset.TS"),
+            measured_lufs_milli: Some(-2_300),
+            indexed_resume,
+            program_started: false,
+            pending_preparation: None,
+        }
+    }
+
+    #[test]
+    fn zero_offset_ts_start_uses_the_existing_canonical_take_path() {
+        let loaded = loaded_ts_asset(None);
+        assert!(matches!(indexed_resume_for_take(&loaded, 0), Ok(None)));
+    }
+
+    #[test]
+    fn nonzero_ts_start_without_a_verified_derivative_is_gated() {
+        let loaded = loaded_ts_asset(None);
+        assert!(indexed_resume_for_take(&loaded, 1_500).is_err());
+    }
+
+    #[test]
+    fn nonzero_non_ts_start_keeps_the_existing_take_path() {
+        let mut loaded = loaded_ts_asset(None);
+        loaded.media_path = PathBuf::from("asset.mov");
+        assert!(matches!(indexed_resume_for_take(&loaded, 1_500), Ok(None)));
+    }
+
+    #[test]
+    fn healthy_indexed_resume_is_selected_and_verified() {
+        let bytes = b"indexed derivative";
+        let directory = tempfile::tempdir().unwrap();
+        let media_path = directory.path().join("asset.indexed.TS");
+        std::fs::write(&media_path, bytes).unwrap();
+        use indexed_resume_identity::prepare_indexed_resume;
+        use sha2::{Digest, Sha256};
+        let resume = prepare_indexed_resume(
+            &media_path,
+            &format!("{:x}", Sha256::digest(bytes)),
+            bytes.len() as u64,
+        )
+        .expect("prepare succeeds");
+        let loaded = loaded_ts_asset(Some(resume));
+        let selected = indexed_resume_for_take(&loaded, 1_500)
+            .expect("a nonzero TS start requires a derivative")
+            .expect("the prepared derivative is selected");
+        assert_eq!(selected.media_path, media_path);
+        assert!(verify_indexed_resume_file(selected).is_ok());
     }
 }

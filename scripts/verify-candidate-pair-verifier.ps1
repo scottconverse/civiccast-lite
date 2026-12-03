@@ -76,6 +76,39 @@ try {
         throw 'ASSERTION FAILED: a canonical manifest and exact sibling installer must validate as one candidate pair.'
     }
 
+    # The next candidate release carries a version this verifier has never seen; it must be
+    # accepted from the manifest together with the installer named after it.
+    $futureInstallerName = 'TownLight-Station-0.1.0.16-x64-setup.exe'
+    $futureInstallerPath = Join-Path $fixtureRoot $futureInstallerName
+    [IO.File]::WriteAllBytes($futureInstallerPath, [byte[]](5, 6, 7, 8))
+    $futureInstallerHash = (Get-FileHash -LiteralPath $futureInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest.version = '0.1.0.16'
+    $manifest.installer = $futureInstallerName
+    $manifest.installer_sha256 = $futureInstallerHash
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    $futureAccepted = $false
+    try {
+        $futureIdentity = Get-TownLightCandidateIdentity -ManifestPath $manifestPath -ExpectedSourceCommit $manifest.source_commit
+        $futureAccepted = $futureIdentity.installer_sha256 -ceq $futureInstallerHash
+    } catch { $futureAccepted = $false }
+    if (-not $futureAccepted) {
+        throw 'ASSERTION FAILED: a four-part candidate version declared by the manifest must validate.'
+    }
+
+    $manifest.version = '0.1.0.16-rc1'
+    $manifest.installer = 'TownLight-Station-0.1.0.16-rc1-x64-setup.exe'
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    $rejectedPrerelease = $false
+    try { Get-TownLightCandidateIdentity -ManifestPath $manifestPath | Out-Null } catch { $rejectedPrerelease = $true }
+    if (-not $rejectedPrerelease) {
+        throw 'ASSERTION FAILED: a candidate version carrying a prerelease suffix must fail.'
+    }
+
+    $manifest.version = '0.1.0'
+    $manifest.installer = 'TownLight-Station-0.1.0-x64-setup.exe'
+    $manifest.installer_sha256 = $installerHash
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+
     $manifest.tsduck_source_url = 'https://example.invalid/TSDuck.zip'
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
     $rejectedTSDuckSource = $false
@@ -216,7 +249,7 @@ try {
         throw 'ASSERTION FAILED: an unsigned identity with signer metadata must fail signature coherence validation.'
     }
 
-    Write-Output 'Candidate-pair verifier fixture harness passed (size-type matrix + 14 hostile assertions).'
+    Write-Output 'Candidate-pair verifier fixture harness passed (size-type matrix + 15 hostile assertions + a four-part candidate version case).'
 }
 finally {
     if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
