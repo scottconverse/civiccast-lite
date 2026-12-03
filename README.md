@@ -26,9 +26,11 @@ The Rust station service owns scheduling, operator authentication, and SQLite st
 
 ## What has been verified
 
-**v0.1.0.16 (commit `f4d94ea`)** had a native installation and startup check on Apple silicon and an isolated WSL installation and startup check on Ubuntu 26.04 amd64. Short real-footage playout checks ran on Halo. The journal compatibility fix was verified on Windows and Ubuntu. The final Windows x64 installer carries a verified Scott Converse Authenticode signature and timestamp. [Windows signing run](https://github.com/scottconverse/civiccast/actions/runs/47013222383)
+**v0.1.0.16 (commit `f4d94ea`)** had a native installation and startup check with the original Apple silicon package and an isolated WSL installation and startup check on Ubuntu 26.04 amd64. Short real-footage playout checks ran on Halo. The journal compatibility fix was verified on Windows and Ubuntu. The final Windows x64 installer carries a verified Scott Converse Authenticode signature and timestamp. [Windows signing run](https://github.com/scottconverse/civiccast/actions/runs/47013222383)
 
-The Windows workspace suite reported 1,255 passes, five pre-existing failures, and two ignored tests. The planned Windows and macOS endurance soaks were canceled before the corrected runs started. [Release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
+The current Apple silicon installer is Developer ID-signed, notarized, and stapled. Gatekeeper accepted the package, and the public download matched the published checksum. [Mac signing run](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/47208804968)
+
+The Windows workspace suite reported 1,255 passes, five failures, and two ignored tests. The planned Windows and macOS endurance soaks were canceled before the corrected runs started. [Release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
 
 **v0.1.0.14 (commit `6d03fd4`)** passed clean installation, service startup, and operator console checks on Windows x64, macOS arm64, and Ubuntu 26.04 amd64. The Windows check used the final signed installer. [Hosted build and Unix checks](https://github.com/scottconverse/civiccast-lite/actions/runs/45429657255) · [Signed Windows check](https://github.com/scottconverse/civiccast/actions/runs/45434131285)
 

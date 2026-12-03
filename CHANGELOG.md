@@ -8,6 +8,7 @@
 - Removed unwired analytics, production control room, remote contribution, and subscription contract crates.
 - First-party code and documentation in this release use Apache-2.0. Third-party components retain their terms. [Release license](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/LICENSE)
 - All three packages include build provenance. The macOS package includes a GStreamer plugin and license inventory, and its installer unloads the previous station job before loading the new one. The Ubuntu package uses Cargo's release profile.
+- The public Apple silicon installer is Developer ID-signed, notarized, and stapled. [Mac signing run](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/47208804968)
 
 ## [v0.1.0.14](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14)
 

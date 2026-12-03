@@ -175,7 +175,7 @@ flowchart TD
 
 ## Testing and limits
 
-Release verification covered the final Windows installer signature, native macOS installation and startup, and Ubuntu installation and startup in WSL. The journal compatibility correction was verified on Windows and Ubuntu. Short real-footage checks on Halo covered preceding playout fixes. The planned Windows and macOS endurance soaks were canceled.
+Release verification covered the final Windows installer signature, installation and startup with the original macOS package, and Ubuntu installation and startup in WSL. The current Mac download passed Developer ID signature, notarization, and Gatekeeper checks. The journal compatibility correction was verified on Windows and Ubuntu. Short real-footage checks on Halo covered preceding playout fixes. The planned Windows and macOS endurance soaks were canceled.
 
 The Windows workspace suite reported 1,255 passes, five failures, and two ignored tests. Three failure patterns had been seen before this candidate. Two storage fixtures failed on SQLite constraints. [Release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
 
