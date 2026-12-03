@@ -168,9 +168,9 @@ fn current_major_requires_complete_fallback_tone_audit_fields() {
 }
 
 #[test]
-fn immediately_prior_persisted_major_may_omit_fallback_tone_audit_fields() {
+fn retired_v12_persisted_major_may_omit_fallback_tone_audit_fields() {
     let mut legacy = fallback_tone_activation_event();
-    legacy.version.major -= 1;
+    legacy.version.major = 12;
     if let WorkerEvent::FallbackToneActivated {
         tone,
         activated_at_monotonic_ms,
@@ -185,6 +185,26 @@ fn immediately_prior_persisted_major_may_omit_fallback_tone_audit_fields() {
     frame.extend_from_slice(&payload);
 
     assert_eq!(decode_persisted_event_frame(&frame).unwrap(), legacy);
+}
+
+#[test]
+fn v13_persisted_major_requires_fallback_tone_audit_fields() {
+    let mut legacy = fallback_tone_activation_event();
+    legacy.version.major = 13;
+    if let WorkerEvent::FallbackToneActivated {
+        tone,
+        activated_at_monotonic_ms,
+        ..
+    } = &mut legacy.event
+    {
+        *tone = None;
+        *activated_at_monotonic_ms = None;
+    }
+    let payload = serde_json::to_vec(&legacy).unwrap();
+    let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+
+    assert!(decode_persisted_event_frame(&frame).is_err());
 }
 
 #[test]

@@ -1720,20 +1720,14 @@ pub fn decode_event_frame(frame: &[u8]) -> Result<WorkerEventEnvelope, ProtocolE
     validate_decoded_event(&event, true)
 }
 
-/// Decodes an event persisted in the durable worker journal.
-///
-/// IPC remains strict to the current protocol major. Journals may contain the
-/// immediately previous major because their immutable history outlives one
-/// worker binary; the event shape remains backward-compatible and still goes
-/// through every current field validator. No older or future major is accepted.
+/// Persisted reader compatibility: explicit v12 and v13 on disk, plus the current live major.
+/// Live IPC accepts the current major only. v13+ persisted fallback-tone audit must be complete.
 pub fn decode_persisted_event_frame(frame: &[u8]) -> Result<WorkerEventEnvelope, ProtocolError> {
     let event: WorkerEventEnvelope = decode_frame(frame)?;
-    let previous_major = PROTOCOL_VERSION.major.checked_sub(1);
-    if event.version.major != PROTOCOL_VERSION.major && Some(event.version.major) != previous_major
-    {
+    if !matches!(event.version.major, 12 | 13) && event.version.major != PROTOCOL_VERSION.major {
         return Err(ProtocolError::UnsupportedMajor(event.version.major));
     }
-    validate_decoded_event(&event, event.version.major == PROTOCOL_VERSION.major)
+    validate_decoded_event(&event, event.version.major != 12)
 }
 
 fn validate_decoded_event(
