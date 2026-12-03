@@ -11,7 +11,7 @@ Download the package for your station machine and `SHA256SUMS.txt` from the [rel
 | Platform | Package and installation | Operator console on the station |
 | --- | --- | --- |
 | Windows x64 | `CivicCast-Lite-0.1.0.16-windows-x64-setup.exe`. Check with `Get-AuthenticodeSignature`. Expect a valid Scott Converse Authenticode signature. Run the setup executable with administrator approval. | `http://127.0.0.1:4070/` |
-| macOS on Apple silicon | `CivicCast-Lite-0.1.0.16-arm64.pkg`. Open the package in Installer or run `sudo installer -pkg CivicCast-Lite-0.1.0.16-arm64.pkg -target /` from the download folder. The station binaries have ad hoc signatures. Local macOS installation policy applies. | `http://127.0.0.1:8787/` |
+| macOS on Apple silicon | `CivicCast-Lite-0.1.0.16-arm64.pkg`. Open the package in Installer or run `sudo installer -pkg CivicCast-Lite-0.1.0.16-arm64.pkg -target /` from the download folder. The installer is signed with Apple Developer ID and notarized, with the notarization ticket stapled. | `http://127.0.0.1:8787/` |
 | Ubuntu 26.04 amd64 | `CivicCast-Lite-0.1.0.16-ubuntu26-amd64.deb`. From the download folder, run `sudo apt install ./CivicCast-Lite-0.1.0.16-ubuntu26-amd64.deb`. | `http://127.0.0.1:8787/` |
 
 The installed service binds to the station's loopback address. Open the console on the station itself. Some console titles and Windows paths display TownLight Station. macOS and Ubuntu retain the CivicCast Lab identifiers listed below.

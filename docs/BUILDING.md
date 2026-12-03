@@ -115,6 +115,8 @@ shasum -a 256 "$build/CivicCast-Lite-$version-arm64-$short.pkg"
 
 The packager sets a relative loader path and applies an ad hoc signature to each station executable. It checks the app's `BUILD-PROVENANCE.txt` and bundled GStreamer license files under `licenses/`. `licenses/PLUGIN-INVENTORY.txt` lists the plugins shipped in `media/lib/gstreamer-1.0`. `licenses/INVENTORY.txt` covers the core libraries in `media/lib`. [macOS package script](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/installer/macos/build.sh)
 
+The published v0.1.0.16 Apple silicon package goes through a separate GitHub Actions workflow for Developer ID signing, notarization, and stapling. [Verified signing run](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/47208804968)
+
 ## Ubuntu 26.04 amd64
 
 Use Ubuntu 26.04 on x86-64 and Rust 1.100.0 from rustup. The package combines GStreamer 1.28.6 core, the distro's matching 1.28-series plugin packages and two Rust plugins from crates.io. Use the pinned Cargo lockfiles. Keep the runtime's generated `PROVENANCE` for the exact distro package versions and bundled hashes.
