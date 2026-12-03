@@ -1,5 +1,6 @@
 > CivicCast Lite: inherited Rust assessment. See [SEPARATION.md](SEPARATION.md).
 > Original dates and internal identities below are preserved; this is not Townlight recorder status.
+> The [v0.1.0.16 release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16) removed unwired analytics, production control room, remote contribution, and subscription contract crates. The rows below retain the earlier assessment.
 
 # Townlight Station capability ledger
 
@@ -15,7 +16,7 @@ on a fresh Windows machine, followed by operator bootstrap and configuration, re
 scheduled on-air operation, caption verification, service restart and recovery, and an uninterrupted
 four-to-eight-hour soak. It covered the station kernel within the broader S1–S26 product scope.
 For CivicCast Lite's current release and verification results, see the
-[v0.1.0.14 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14) and
+[v0.1.0.16 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16) and
 [README](README.md).
 
 Status vocabulary:

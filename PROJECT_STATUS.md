@@ -6,9 +6,9 @@
 
 **Status date:** 2026-08-29  
 
-**Historical release verdict:** The inherited Townlight assessment found a station kernel with incomplete PEG feature coverage and an unmet Townlight-era beta gate. The current CivicCast Lite prerelease is [v0.1.0.14](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14).
+**Historical release verdict:** The inherited Townlight assessment found a station kernel with incomplete PEG feature coverage and an unmet Townlight-era beta gate. The current CivicCast Lite prerelease is [v0.1.0.16](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16).
 
-**Repository truth:** `main`, `README.md`, `CAPABILITIES.md`, and the evidence records under `docs/proof/`
+The [capability ledger](CAPABILITIES.md) and [proof records](docs/proof/) preserve the inherited assessment. The current prerelease comes from the [v0.1.0.16 tag](https://github.com/scottconverse/civiccast-lite/tree/v0.1.0.16).
 
 ## Bottom line
 
@@ -43,7 +43,7 @@ the following checks on a fresh Windows machine.
 
 That was a narrow station-kernel beta gate. Passing it would not have closed the remaining S1-S26
 product scope or proved production-headend acceptance. For current release and scope, see the
-[v0.1.0.14 release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14) and
+[v0.1.0.16 release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16) and
 [README](README.md).
 
 ## What is materially implemented

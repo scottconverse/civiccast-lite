@@ -1,18 +1,18 @@
 # CivicCast Lite user manual
 
-This guide covers the public [v0.1.0.14 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14). Use the operator console to run the station. Viewers watch through an independently hosted website, a cable receiver, or a streaming provider.
+This guide covers the public [v0.1.0.16 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16), built from source commit `f4d94ea61f9ccf6670fe2f900b02b6303f862298`. Use the operator console to run the station. Viewers watch through an independently hosted website, a cable receiver, or a streaming provider.
 
 ## New users
 
 ### Install and open the console
 
-Download the package for your station machine and `SHA256SUMS.txt` from the [release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14). Compare the downloaded file's SHA-256 digest with the matching line in the checksum file. Use `Get-FileHash -Algorithm SHA256 <file>` on Windows, `shasum -a 256 <file>` on macOS, or `sha256sum <file>` on Ubuntu. If the digest differs, download a fresh copy and check again before installing.
+Download the package for your station machine and `SHA256SUMS.txt` from the [release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16). Compare the downloaded file's SHA-256 digest with the matching line in the checksum file. Use `Get-FileHash -Algorithm SHA256 <file>` on Windows, `shasum -a 256 <file>` on macOS, or `sha256sum <file>` on Ubuntu. If the digest differs, download a fresh copy and check again before installing.
 
 | Platform | Package and installation | Operator console on the station |
 | --- | --- | --- |
-| Windows x64 | `CivicCast-Lite-0.1.0.14-windows-x64-setup.exe`. Check with `Get-AuthenticodeSignature`. Expect a valid Scott Converse Authenticode signature. Run the setup executable with administrator approval. | `http://127.0.0.1:4070/` |
-| macOS on Apple silicon | `CivicCast-Lite-0.1.0.14-arm64.pkg`. Open the package in Installer or run `sudo installer -pkg CivicCast-Lite-0.1.0.14-arm64.pkg -target /` from the download folder. The station binaries have ad hoc signatures. Local macOS installation policy applies. | `http://127.0.0.1:8787/` |
-| Ubuntu 26 amd64 | `CivicCast-Lite-0.1.0.14-ubuntu26-amd64.deb`. From the download folder, run `sudo apt install ./CivicCast-Lite-0.1.0.14-ubuntu26-amd64.deb`. | `http://127.0.0.1:8787/` |
+| Windows x64 | `CivicCast-Lite-0.1.0.16-windows-x64-setup.exe`. Check with `Get-AuthenticodeSignature`. Expect a valid Scott Converse Authenticode signature. Run the setup executable with administrator approval. | `http://127.0.0.1:4070/` |
+| macOS on Apple silicon | `CivicCast-Lite-0.1.0.16-arm64.pkg`. Open the package in Installer or run `sudo installer -pkg CivicCast-Lite-0.1.0.16-arm64.pkg -target /` from the download folder. The station binaries have ad hoc signatures. Local macOS installation policy applies. | `http://127.0.0.1:8787/` |
+| Ubuntu 26.04 amd64 | `CivicCast-Lite-0.1.0.16-ubuntu26-amd64.deb`. From the download folder, run `sudo apt install ./CivicCast-Lite-0.1.0.16-ubuntu26-amd64.deb`. | `http://127.0.0.1:8787/` |
 
 The installed service binds to the station's loopback address. Open the console on the station itself. Some console titles and Windows paths display TownLight Station. macOS and Ubuntu retain the CivicCast Lab identifiers listed below.
 
@@ -24,7 +24,7 @@ The installed service binds to the station's loopback address. Open the console 
 
 ### Schedule a recorded program
 
-1. In the media library, use **Import media** with a path the station service can read. Watch ingest and wait for the asset to reach **Ready**.
+1. In **Managed library**, enter an **Absolute source path** the station service can read and select **Import & verify**. Follow **Ingest and transcode jobs** until the asset shows **Ready**.
 2. In **Schedule**, select the intended channel. Under **Create manual draft**, choose the ready asset, enter the title, and set the start time. Check the time against the station's programming schedule.
 3. Leave **Air duration (seconds)** at the asset's measured duration to run the entire program. For a 4-hour, 25-minute meeting, the full duration is 15,900 seconds. Leave room for that duration before the next program.
 4. Select **Prepare commit**. Review the channel, start, duration, conflicts, and missing-media messages. Once the preview is clear, select **Approve & commit to air**.
@@ -39,19 +39,19 @@ Prepare a new preview after editing the draft. **Schedule items** shows current 
 1. Have the setup administrator configure the channel's live source and confirm the sender is feeding it. In the live takeover screen, select the correct channel and source.
 2. Enter the reason and select **Request arm**. Wait for **Armed**. The five-minute arm window is the time available to take the source.
 3. Select **Take Live** and **Confirm Take Live**. A live take can interrupt a scheduled program. Check **ON AIR** and verify the program on the receiving side.
-4. At the end of the show, select **Return to Schedule** and confirm. Check which program is now on air and that each configured destination has followed the switch.
+4. Select **Return to Schedule**, then **Confirm Return to Schedule**. Returning partway through a recorded program can wait while the station verifies an indexed playback copy. Check which source is now on air and verify each configured destination.
 
 ### Check the three destinations
 
 | Destination | What to check |
 | --- | --- |
 | Cable | Use the configured headend or transport receiver. Tune the expected service and confirm the picture advances and the sound is present. |
-| YouTube | In Studio, select the intended private broadcast. While the Lab channel is sending, play the preview and check picture, motion, and sound. The channel's source selection and YouTube's broadcast visibility are separate controls. |
+| YouTube | In Studio, select the intended broadcast. While the station's channel is sending, play the preview and check picture, motion, and sound. The channel's source selection and YouTube's broadcast visibility are separate controls. |
 | Station website | Open the station's viewer site, choose the channel, and press **Play**. The website plays the station's own HLS feed and works independently of YouTube. |
 
 ### Upload a finished meeting to YouTube
 
-Upload controls appear only in builds that include the upload feature.
+This feature belongs to the main branch and is absent from the v0.1.0.16 prerelease.
 
 1. In the media library, select a **ready** meeting recording.
 2. Open **Upload to YouTube**.
@@ -60,9 +60,9 @@ Upload controls appear only in builds that include the upload feature.
 5. Start the upload. You may close the console. Check progress later on the same asset.
 6. Wait for **processing**, then **ready**. Select **Copy watch link**.
 
-**Watch-link behavior:** Private links work for authorized viewers. Unlisted links work for anyone with the link. Public links are broadly visible.
+**Watch-link behavior.** Private links work for authorized viewers. Unlisted links work for anyone with the link. Public links are broadly visible.
 
-**Exceptions:** If the connection expired, ask the administrator to reconnect the same channel. If status is **Needs review**, check YouTube Studio before another attempt.
+**Exceptions.** If the connection expired, ask the administrator to reconnect the same channel. If status is **Needs review**, check YouTube Studio before another attempt.
 
 Live outputs use an independent RTMP configuration.
 
@@ -74,7 +74,7 @@ Live outputs use an independent RTMP configuration.
 
 | Platform | Supervisor and service status | Private state directory |
 | --- | --- | --- |
-| Windows | `Get-Service TownLightStation`. Check Windows System log entries from Service Control Manager for service start failures. The install receipt is in the state directory. | `C:\ProgramData\TownLight Station` |
+| Windows | `Get-Service TownLightStation`. Check Windows System log entries from Service Control Manager for service start failures. Check the installed version and source commit in `install-receipt.json` in the state directory. | `C:\ProgramData\TownLight Station` |
 | macOS | `sudo launchctl print system/org.civiccast.lab`. The daemon sends stdout and stderr to `service.log` in the state directory. | `/Library/Application Support/CivicCast Lab/state` |
 | Ubuntu | `systemctl status civiccast-lab` and `journalctl -u civiccast-lab -n 100 --no-pager`. | `/var/lib/civiccast-lab` |
 
@@ -84,30 +84,32 @@ Check the console's local `/health` endpoint for service availability. In the co
 
 **Cable.** Use the channel's authorized output configuration to match the headend's supported MPEG-TS transport profile. Confirm the destination, transport, service assignments, and receiver requirements with the headend operator. Test a short program at the receiver before relying on the path for a live event.
 
-**RTMP or RTMPS.** In **Continuous streaming output**, a Setup Admin selects the channel and enters the full provider ingest URL, including its stream key. Select **Save destination**. Each channel has one continuous streaming destination. Use separate credentials when sending different channels to different YouTube broadcasts. Keep ingest URLs out of issue reports, screenshots, and shell history. **Turn off streaming** disables this branch while leaving cable and portal enabled.
+**RTMP or RTMPS.** In **Continuous streaming output**, a Setup Admin selects the channel and enters the full provider ingest URL, including its stream key. Select **Save destination**. Each channel has one continuous streaming destination. Use separate credentials when sending different channels to different YouTube broadcasts. Keep ingest URLs out of issue reports, screenshots, and shell history. **Turn off streaming** leaves configured cable and portal paths independent.
 
-**Independent HLS portal.** Point a static HTTPS web server at the generated viewer directory. The package defaults are `public-portal` under the Windows installation directory, `/Library/WebServer/Documents/civiccast-lab` on macOS, and `/var/www/civiccast-lab` on Ubuntu. Administrators can configure an absolute path through `CIVICCAST_PORTAL_ROOT`. Give the station service write access and the web server read access to that tree. Serve `.m3u8` as `application/vnd.apple.mpegurl` and `.ts` as `video/mp2t`. Revalidate live playlists and `channels.json`, use `index.html` as the default document, and disable directory listing. Keep the console, private state, and credentials outside the web root. [Portal setup](../web/portal/README.md)
+**Independent HLS portal.** Point a static HTTPS web server at the generated viewer directory. The package defaults are `public-portal` under the Windows installation directory, `/Library/WebServer/Documents/civiccast-lab` on macOS, and `/var/www/civiccast-lab` on Ubuntu. Administrators can configure an absolute path through `CIVICAST_PORTAL_ROOT`. Give the station service write access and the web server read access to that tree. Serve `.m3u8` as `application/vnd.apple.mpegurl` and `.ts` as `video/mp2t`. Revalidate live playlists and `channels.json`, use `index.html` as the default document, and disable directory listing. Keep the console, private state, and credentials outside the web root. [Portal setup](../web/portal/README.md)
 
 ### Connect a channel for YouTube uploads
 
-These steps apply to builds with finished-meeting uploads.
+These steps apply to main-branch builds with finished-meeting uploads.
 
 1. In Google Cloud, configure a **Desktop OAuth client** and enable **YouTube Data API v3**.
 2. In Lite's **Publishing** screen, enter the **Desktop client ID** and **client secret**. Enter the **exact expected channel ID**.
 3. From a browser running on the station, open Google sign-in. Complete authorization for the intended channel. The on-screen response confirms the channel.
-4. Keep desktop credentials and authorization links private. Do not capture screenshots.
+4. Keep desktop credentials and authorization links private. Keep credentials and authorization links out of screenshots.
 
-**Expiry note:** Google External Testing grants expire on typical non-basic scopes after 7 days. Reconnect when the grant expires. Live outputs use an independent RTMP configuration.
+**Expiry note.** Google External Testing grants expire on typical non-basic scopes after 7 days. Reconnect when the grant expires. Live outputs use an independent RTMP configuration.
 
 [Google OAuth 2.0 for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app) · [YouTube Data API v3](https://developers.google.com/youtube/v3) · [OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 ### Back up and recover
 
-Back up the station database, channel journals, managed media, and local service configuration as a consistent set. Use a service-stopped backup window for a filesystem copy and preserve file ownership and access permissions. Keep operator recovery codes in separate protected storage.
+Before an upgrade, stop the station service during a maintenance window. Back up `station.db`, the entire `channel-journals` directory, managed media, `media-indexed-resume`, service configuration, and protected credentials as a consistent set. Include every journal generation, manifest, and active file. Preserve paths, ownership, and permissions. Keep operator recovery codes in separate protected storage.
 
-On macOS and Ubuntu, retain the same `station-master.key` used to protect stored destination credentials. Back it up separately and securely. On macOS it is under `/Library/Application Support/CivicCast Lab/credentials`. Ubuntu's packaged unit loads it through systemd from `/etc/civiccast-lab/credentials/station-master.key`. Windows uses machine DPAPI. Verify credential recovery before relying on restored state on a different machine.
+Retain the station's `station-master.key` on macOS and Ubuntu. On macOS the file is in `/Library/Application Support/CivicCast Lab/credentials`. The Ubuntu unit loads it from `/etc/civiccast-lab/credentials/station-master.key` through systemd. Windows protects stored credentials with machine DPAPI. Verify credential recovery before relying on restored state on another machine.
 
-After restore, confirm service health, sign-in, media readiness, the intended schedule and channel state, and receiver playback on each configured path.
+Version 0.1.0.16 reads mixed-version journal history. If journal validation fails, leave the journal files in place and preserve the complete station state and logs. For rollback, stop the service and use the installer that matches your state backup. After restore, confirm service health, sign-in, media readiness, the schedule, channel state, and playback at each receiver.
+
+Journal manifests bind sealed and active files to their filesystem identities. A file-by-file copy can change those identities even when every byte matches. For a same-machine rollback, retain the original state tree and restore it with an identity-preserving operation, such as a same-volume rename while the service is stopped. Keep the original manifest and its files together.
 
 ### Diagnose problems
 
@@ -116,15 +118,17 @@ After restore, confirm service health, sign-in, media readiness, the intended sc
 | Console unavailable | Check the local port, service status, and supervisor logs. |
 | Media stays unready | Check the ingest job's reason, source readability, and available disk space. |
 | Commit blocked | Check the preview for missing media, conflicting times, and duration. Correct the draft and prepare again. |
+| Indexed resume pending or unavailable | Check asset readiness, derivative preparation logs, disk space, and the next scheduler tick. The scheduler defers the switch, retains healthy current output, and retries while the window is eligible. |
+| Journal startup error | Check the service log and channel journal. Mixed-version journal history is retained. Leave the journal in place and preserve full matching state and logs on startup error. Stop before manual deletion or editing and use a matching backup for rollback. |
 | RTMP shows progress but the provider preview is blank | Confirm the channel and matching broadcast in the provider UI, and check the provider's ingest status and preview player. |
 | Portal stays stale | Check the generated channel list, playlist and newest segments, then verify the server's MIME types and cache behavior. Resume playback manually if browser policy prevents autoplay. |
 | Sound continues but picture freezes | Capture the channel, precise time, source type, receiver, and whether another destination shows the same behavior. Keep the capture and corresponding logs together. |
 
-For capacity checks, record the package version, host, active channels, source types, destinations, and receiver results. Three, six, and nine are test tiers. macOS passed short cable and portal checks at each tier and Ubuntu passed local RTMP receiver recovery. The R7 nine-channel picture freeze, YouTube viewer playback, and physical Ubuntu R9 capacity remain open.
+For capacity checks, record the package version, host, active channels, source types, destinations, and receiver results. See the [release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16) for current evidence and open checks.
 
 ## Architecture
 
-Each enabled channel runs in a supervised worker. The station service manages the media library, schedule, operator accounts, and configuration. A worker uses the current schedule, a confirmed live take, or the fallback source to feed its on-air outputs. If a worker exits, the service starts a replacement and reconciles that channel against its journal and schedule.
+The station manages the library, schedule, operators, and configuration. One worker per enabled channel selects a scheduled recording, a live take, or fallback. The service checks the journal before replacement and reconciles the schedule when ready. Partway MPEG-TS playback from a fresh branch uses an indexed copy.
 
 ```mermaid
 flowchart LR
@@ -132,10 +136,10 @@ flowchart LR
   Station --> Schedule[("Schedule and configuration")]
   Station <-->|"Commands and events"| Worker["One worker per enabled channel"]
   Worker --> Cable["Cable receiver"]
-  Worker --> RTMP["Optional RTMP or RTMPS destination"]
+  Worker --> RTMP["Optional nonblocking RTMP or RTMPS publisher with bounded handoff"]
   Worker --> HLS["Independent HLS viewer website"]
 ```
 
 The operator console uses a loopback address. Expose only the generated viewer directory through the website's HTTPS server. Keep station state, media, and credentials outside that directory.
 
-The [full architecture](architecture/overview.md) includes diagrams of the runtime and trust boundaries, media routing, scheduled takes, and worker restart. See the [README](../README.md) for release status and test results.
+The [full architecture](architecture/overview.md) includes diagrams of the runtime and trust boundaries, media routing, scheduled takes, indexed resume, and worker restart. See the [README](../README.md) for release status and test results.

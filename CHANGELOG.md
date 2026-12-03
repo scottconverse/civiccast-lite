@@ -1,5 +1,14 @@
 # CivicCast Lite changelog
 
+## [v0.1.0.16](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
+
+- The playout engine lets retired GStreamer recording inputs shut down before releasing them, reducing interruptions at scheduled transitions.
+- The station prepares indexed playback copies of MPEG-TS recordings in the background to improve seek and resume accuracy. It preserves the original recordings.
+- The station can read durable channel journal records from v12 and v13. The live station-worker protocol uses v14.
+- Removed unwired analytics, production control room, remote contribution, and subscription contract crates.
+- First-party code and documentation in this release use Apache-2.0. Third-party components retain their terms. [Release license](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/LICENSE)
+- All three packages include build provenance. The macOS package includes a GStreamer plugin and license inventory, and its installer unloads the previous station job before loading the new one. The Ubuntu package uses Cargo's release profile.
+
 ## [v0.1.0.14](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.14)
 
 - Manual schedule times and previews use the station profile’s time zone. The console asks for a different time if the entered wall time is skipped or repeated during a daylight-saving transition.

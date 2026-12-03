@@ -2,7 +2,7 @@
 
 Set `CIVICCAST_PORTAL_ROOT` in the station service environment to the absolute path of a dedicated website directory. Its parent must exist and the service account must have write access. Keep the site in a separate tree from the private station database, media library and service credentials.
 
-See the [v0.1.0.14 user manual](../../docs/USER-MANUAL.md) for station installation and output configuration.
+See the [operator manual](../../docs/USER-MANUAL.md) for station installation and output configuration for v0.1.0.16.
 
 The default viewer directory is `public-portal` under the Windows installation directory, `/Library/WebServer/Documents/civiccast-lab` on macOS, and `/var/www/civiccast-lab` on Ubuntu. Point your static web server at that directory.
 

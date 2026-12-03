@@ -1,16 +1,18 @@
 # Build and package CivicCast Lite from a fresh checkout
 
-Clone `https://github.com/scottconverse/civiccast-lite.git` on a build host for the target platform. Check out the exact revision you intend to build. Record the source commit, toolchain versions and SHA-256 of each package. The names TownLight Station and CivicCast Lab still appear in the packaging and service identifiers.
+Clone `https://github.com/scottconverse/civiccast-lite.git` on a build host for the target platform. For this public v0.1.0.16 source, check out tag `v0.1.0.16` at commit `f4d94ea61f9ccf6670fe2f900b02b6303f862298`. Record the source commit, toolchain versions and SHA-256 of each package. The names TownLight Station and CivicCast Lab still appear in the packaging and service identifiers.
 
 Git tracks the application, portal, operator console, lockfiles and packaging scripts. Build inputs also come from the tool and library publishers listed below. Station databases, test footage, saved credentials and private update keys are unnecessary for a build.
 
 ## GitHub-hosted installer candidates
 
-Run [Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) from the branch you want to package. The three jobs check out the same source revision on fresh Windows x64, macOS arm64, and Ubuntu 26.04 amd64 runners. Set the package version for macOS and Ubuntu at dispatch. The Windows job uses the product version in the Inno Setup definition.
+Dispatch the Build installers workflow with `--ref v0.1.0.16` and `-f version=0.1.0.16`, or select a branch at the same commit. The Windows, macOS and Ubuntu jobs check out that revision. The Windows job checks that the dispatch version matches `installer/TownLightStation.iss`. [Run Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) · [Tagged workflow source](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/.github/workflows/build-installers.yml)
+
+Each package carries `BUILD-PROVENANCE.txt` with the source commit, ref, platform, timestamp and workflow run. Hosted macOS and Ubuntu package names include the first nine characters of the commit. The release uses shorter download names.
 
 Download the three artifacts from the workflow run. Verify the Windows setup SHA-256 against `candidate-manifest.json` and the macOS and Ubuntu packages against their `SHA256SUMS.txt` files. The run page identifies the source commit. These are build candidates. The Windows setup is unsigned, and the release signing procedure remains separate.
 
-For this release the Windows setup package reports `0.1.0.14`. Its runtime and updater receipts use the matching semantic version `0.1.14` and record the same source commit.
+For a `0.1.0.16` candidate the Windows setup package reports `0.1.0.16`. Its runtime and updater receipts use the matching semantic version `0.1.16` and record the same source commit.
 
 Select `use_signed_gstreamer` to embed the exact re-signed Windows GStreamer installer shipped as a [v0.1.0.13 build input](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.13). The Windows SDK installation uses the pinned upstream installer. The workflow verifies the SHA-256 and Authenticode provenance of the redistributable before embedding it.
 
@@ -27,7 +29,7 @@ Select `use_signed_gstreamer` to embed the exact re-signed Windows GStreamer ins
 | [FFmpeg LGPL caption decoder ZIP](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-08-31-13-27/ffmpeg-n9.0.1-11-ge47273f4d9-win64-lgpl-9.0.zip) | `TownLightStation-Toolchain-20260831` | `2484854ad6988d34560f4e6ea7a6ecb9dde0af7c229d2591815d056b04ec4f56` |
 | [TSDuck 3.44-4676 portable ZIP](https://github.com/tsduck/tsduck/releases/download/v3.44-4676/TSDuck-Win64-3.44-4676-Portable.zip) | `TownLightStation-Toolchain-20260826` | `b0ca0f963fcd77488b8c32d6f9d85030daa891ed753c36e57bbb458807a44eb1` |
 
-Install GStreamer with the development preset (`/TYPE=devel`) to `%LOCALAPPDATA%\Programs\gstreamer\1.0\msvc_x86_64`. The [Windows workflow](../.github/workflows/windows-kernel.yml) shows the upstream installer's noninteractive options and SDK checks. The SDK supplies `pkg-config.exe` in `bin`, and the wrapper puts it on PATH. Set `PKG_CONFIG_PATH` to the SDK's `lib\pkgconfig` for this build shell. From the checkout root, restore the locked dependencies before invoking the offline native build:
+Install GStreamer with the development preset (`/TYPE=devel`) to `%LOCALAPPDATA%\Programs\gstreamer\1.0\msvc_x86_64`. The [Windows workflow](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/.github/workflows/windows-kernel.yml) shows the upstream installer's noninteractive options and SDK checks. The SDK supplies `pkg-config.exe` in `bin`, and the wrapper puts it on PATH. Set `PKG_CONFIG_PATH` to the SDK's `lib\pkgconfig` for this build shell. From the checkout root, restore the locked dependencies before invoking the offline native build:
 
 ```powershell
 $env:TOWNLIGHT_CARGO_EXECUTABLE = Join-Path $env:USERPROFILE '.rustup\toolchains\1.97.1-x86_64-pc-windows-msvc\bin\cargo.exe'
@@ -37,9 +39,9 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File installer/build-installer.ps1
 ```
 
-The build emits the candidate setup and `candidate-manifest.json` under `dist`. The manifest records the payload hashes and source commit. If rebuilding the console changes tracked files, commit the intended changes before making the release candidate.
+The build emits the candidate setup, `BUILD-PROVENANCE.txt` and `candidate-manifest.json` under `dist`. The manifest records the payload hashes and source commit. If rebuilding the console changes tracked files, commit the intended changes before making the release candidate.
 
-For the signed redistributable, download `gstreamer-1.28.6-windows-x64-civiccast-signed.exe` from `v0.1.0.13` and verify SHA-256 `daf7cf53c5ed1d58b802143d34fea6645d8ac92c3a954e0219d7d3a42b135d4f`. Store it alongside the upstream installer in `%LOCALAPPDATA%\Temp\TownLightStation-Toolchain-20260820`, then pass `-UseSignedGStreamer` to `installer/build-installer.ps1`. The build checks the committed signing receipt and the file's Authenticode signature and timestamp.
+For the signed redistributable, download `gstreamer-1.28.6-windows-x64-civiccast-signed.exe` from `v0.1.0.13` and verify SHA-256 `daf7cf53c5ed1d58b802143d34fea6645d8ac92c3a954e0219d7d3a42b135d4f`. Store it alongside the upstream installer in `%LOCALAPPDATA%\Temp\TownLightStation-Toolchain-20260820`, then pass `-UseSignedGStreamer` to `installer/build-installer.ps1`. The build checks the committed signing receipt and the file's Authenticode signature and timestamp. The signed v0.1.0.16 Windows installer embeds this same GStreamer redistributable.
 
 ### Windows release signing and assembly
 
@@ -48,7 +50,7 @@ Maintainers use the [CivicCast GitHub signing workflow](https://github.com/scott
 The [GStreamer rebuild recipe](GSTREAMER-WINDOWS.md) covers the package used for the Halo check. It signs the Inno setup engine before embedding it, then signs and verifies the outer GStreamer installer. The vendor runtime files remain byte-for-byte unchanged. The Windows Sandbox policy used during testing rejected four unsigned GStreamer runtime DLLs even after the setup engine was accepted. The resulting CivicCast package passed a clean native Windows installation on Halo.
 
 1. Take `stationd.exe`, `channel-worker.exe`, `nas-publisher.exe`, `station-automation-launch-helper.exe` and `station-updater.exe` from the exact candidate build. Match their SHA-256 values to the manifest. Submit the exact files individually through the signer's draft-release intake using `release_tag`, `asset_name` and lowercase `expected_sha256`. Retrieve each `signed-native-installer` artifact and its `signing-receipt.json`. Verify the returned SHA-256, Authenticode publisher and timestamp. Retain the receipts.
-2. Use the ISCC invocation near the end of [build-installer.ps1](../installer/build-installer.ps1) as the compiler define list. Keep the same source commit and pinned third-party inputs. For `v0.1.0.14`, reuse the signed GStreamer asset shipped with `v0.1.0.13` and verify it against the candidate manifest. Set the five executable path, SHA-256 and size definitions from the signed files. Extract `bin/ffmpeg.exe` and `LICENSE.txt` from the pinned FFmpeg ZIP and verify their size and hash against the packager. Use a dedicated output directory.
+2. Use the ISCC invocation near the end of [build-installer.ps1](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/installer/build-installer.ps1) as the compiler define list. Keep the same source commit and pinned third-party inputs. Verify the signed GStreamer redistributable against the candidate manifest. The v0.1.0.14 and v0.1.0.16 releases both used the signed input shipped with v0.1.0.13. Set the five executable path, SHA-256 and size definitions from the signed files. Extract `bin/ffmpeg.exe` and `LICENSE.txt` from the pinned FFmpeg ZIP and verify their size and hash against the packager. Use a dedicated output directory.
 3. Compile with a temporary wrapper that includes the checkout's `installer/TownLightStation.iss`. Replace the two absolute example paths below with paths on the build host.
 
 ```ini
@@ -64,11 +66,12 @@ SignedUninstallerDir=C:/path/to/empty/uninstaller-staging
 
 ## macOS arm64
 
-Use an Apple Silicon host with Xcode Command Line Tools and Rust 1.100.0 from rustup. The recipe recreates the extracted GStreamer SDK, including its `pkg-config`, used by the release build. Run from the checkout root.
+Use an Apple Silicon host with Xcode Command Line Tools and Rust 1.100.0 from rustup. The recipe recreates the extracted GStreamer SDK, including its `pkg-config`, used by the release build. Run from the checkout root. The packaging shell uses `umask 022` so the station service account can traverse the installed application and binary directories.
 
 ```sh
 set -eu
-version=0.1.0.14                      # Set the version being built.
+umask 022
+version=0.1.0.16                      # Set the version being built.
 build=$(mktemp -d)
 prefix="$build/gstreamer"
 runtime=gstreamer-1.0-1.28.6-universal.pkg
@@ -103,12 +106,14 @@ export CARGO_TARGET_DIR="$build/target"
 export RUSTFLAGS="-C link-arg=-Wl,-rpath,$prefix/lib -L native=$prefix/lib"
 test "$(pkg-config --modversion gstreamer-1.0)" = 1.28.6
 cargo +1.100.0 build --locked --release -p stationd -p channel-worker
+commit=$(git rev-parse HEAD)
+short=$(printf '%s' "$commit" | cut -c1-9)
 sh installer/macos/build.sh "$CARGO_TARGET_DIR/release" "$build/$runtime" \
-    "$version" "$build/CivicCast-Lite-$version-arm64.pkg"
-shasum -a 256 "$build/CivicCast-Lite-$version-arm64.pkg"
+    "$version" "$commit" "$build/CivicCast-Lite-$version-arm64-$short.pkg"
+shasum -a 256 "$build/CivicCast-Lite-$version-arm64-$short.pkg"
 ```
 
-The [package script](../installer/macos/build.sh) sets a relative loader path and applies an ad hoc signature to each station executable. This is the signing level used by the existing macOS release.
+The packager sets a relative loader path and applies an ad hoc signature to each station executable. It checks the app's `BUILD-PROVENANCE.txt` and bundled GStreamer license files under `licenses/`. `licenses/PLUGIN-INVENTORY.txt` lists the plugins shipped in `media/lib/gstreamer-1.0`. `licenses/INVENTORY.txt` covers the core libraries in `media/lib`. [macOS package script](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/installer/macos/build.sh)
 
 ## Ubuntu 26.04 amd64
 
@@ -128,7 +133,7 @@ From the checkout root:
 
 ```sh
 set -eu
-version=0.1.0.14                      # Set the version being built.
+version=0.1.0.16                      # Set the version being built.
 build=$(mktemp -d)
 source=gstreamer-1.28.6.tar.xz
 curl -fL --retry 2 "https://gstreamer.freedesktop.org/src/gstreamer/$source" -o "$build/$source"
@@ -145,26 +150,30 @@ curl -fL --retry 2 "https://gstreamer.freedesktop.org/src/gstreamer/$source" -o 
 )
 
 export CARGO_TARGET_DIR="$build/plugins"
-export CARGO_PROFILE_DEV_DEBUG=0
 for plugin in audiofx closedcaption; do
     cargo +1.100.0 info "gst-plugin-$plugin@0.15.4"
     for manifest in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"gst-plugin-$plugin-0.15.4/Cargo.toml"; do
         if test -f "$manifest"; then
-            cargo +1.100.0 build --locked --manifest-path "$manifest"
+            cargo +1.100.0 build --locked --release --manifest-path "$manifest"
             break
         fi
     done
 done
-sh installer/ubuntu/runtime.sh "$build/core-stage/usr" "$CARGO_TARGET_DIR/debug" \
+sh installer/ubuntu/runtime.sh "$build/core-stage/usr" "$CARGO_TARGET_DIR/release" \
     "$build/runtime.tar" "$build/gstreamer-1.28.6/COPYING"
-unset CARGO_PROFILE_DEV_DEBUG
 
 export CARGO_TARGET_DIR="$build/target"
-cargo +1.100.0 build --locked -p stationd -p channel-worker
+cargo +1.100.0 build --locked --release -p stationd -p channel-worker
+commit=$(git rev-parse HEAD)
+short=$(printf '%s' "$commit" | cut -c1-9)
 runtime_sha=$(sha256sum "$build/runtime.tar" | cut -d ' ' -f 1)
-sh installer/ubuntu/build.sh "$CARGO_TARGET_DIR/debug" "$build/runtime.tar" \
-    "$runtime_sha" "$version" "$build/CivicCast-Lite-$version-ubuntu26-amd64.deb"
-sha256sum "$build/CivicCast-Lite-$version-ubuntu26-amd64.deb"
+sh installer/ubuntu/build.sh "$CARGO_TARGET_DIR/release" "$build/runtime.tar" \
+    "$runtime_sha" "$version" "$commit" \
+    "$build/CivicCast-Lite-$version-ubuntu26-amd64-$short.deb"
+sha256sum "$build/CivicCast-Lite-$version-ubuntu26-amd64-$short.deb"
 ```
 
-The reference Linux package uses Cargo's default profile. The app embeds the checked-in console assets on Unix. To refresh them after a frontend change, run `npm ci --ignore-scripts --no-audit` and `npm run build` in `web/operator` and commit the updated assets.
+The reference Linux package uses Cargo's release profile, as the shipped package does. The app
+embeds the checked-in console assets on Unix. To refresh them after a frontend change, run
+`npm ci --ignore-scripts --no-audit` and `npm run build` in `web/operator` and commit the updated
+assets.
