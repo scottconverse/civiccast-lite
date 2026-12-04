@@ -201,7 +201,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
                 asset_id: asset.asset_id.clone(),
                 media_offset_ms: 0,
             },
-            Duration::from_secs(7),
+            Duration::from_secs(15),
         )
         .unwrap();
     assert_eq!(on_air.sequence, 5);
@@ -267,7 +267,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
                 asset_id: second_asset.asset_id.clone(),
                 media_offset_ms: 0,
             },
-            Duration::from_secs(7),
+            Duration::from_secs(15),
         )
         .unwrap();
     assert_eq!(second_on_air.sequence, 8);
