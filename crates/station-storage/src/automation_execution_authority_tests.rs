@@ -1299,7 +1299,8 @@ fn missing_parent_receipt_and_corrupt_failure_code_fail_closed() {
     assert_eq!(
         raw_sql_status(
             &database,
-            "DROP TRIGGER automation_execution_jobs_no_delete;\
+            "PRAGMA foreign_keys = OFF;\
+             DROP TRIGGER automation_execution_jobs_no_delete;\
              DELETE FROM automation_execution_jobs;\
              CREATE TRIGGER automation_execution_jobs_no_delete \
                BEFORE DELETE ON automation_execution_jobs \

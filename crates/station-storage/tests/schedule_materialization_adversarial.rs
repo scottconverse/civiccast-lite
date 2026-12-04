@@ -1753,7 +1753,10 @@ fn materialization_history_preserves_nested_sqlite_failures_as_storage() {
         let store = seed_materializable(&database);
         run_once(&store, &TestEvidenceAuthority::new());
         assert_eq!(
-            raw_sql_status(&database, &format!("DROP TABLE {table}")),
+            raw_sql_status(
+                &database,
+                &format!("PRAGMA foreign_keys = OFF; DROP TABLE {table}")
+            ),
             SQLITE_OK
         );
         assert!(matches!(

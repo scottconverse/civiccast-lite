@@ -881,14 +881,14 @@ mod tests {
         let one_shot = source
             .find("--youtube-publish-worker")
             .expect("one-shot entrypoint exists");
-        let panic_hook = source
+        let one_shot_block = &source[one_shot..];
+        let panic_hook = one_shot_block
             .find("std::panic::set_hook(Box::new(|_| {}));")
             .expect("one-shot entrypoint suppresses panic output");
-        let exit = source
+        let exit = one_shot_block
             .find("std::process::exit(youtube_publish_worker::run_from_stdio());")
             .expect("one-shot entrypoint exits after its only result");
 
-        assert!(one_shot < panic_hook);
         assert!(panic_hook < exit);
     }
 

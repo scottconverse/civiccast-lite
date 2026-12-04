@@ -3367,10 +3367,12 @@ fn pull_frame_matching(
 }
 
 fn test_root(label: &str) -> std::path::PathBuf {
+    static NEXT_ROOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let short_label: String = label.chars().take(24).collect();
     std::env::temp_dir().join(format!(
-        "townlight-engine-{label}-{}-{}",
+        "tl-eng-{short_label}-{}-{seq}",
         std::process::id(),
-        std::thread::current().name().unwrap_or("test")
     ))
 }
 #[test]

@@ -6041,7 +6041,12 @@ fn replace_manifest_from_exact_handle(
     } else {
         std::env::current_dir().map_err(io_error)?.join(destination)
     };
-    let name = destination.as_os_str().encode_wide().collect::<Vec<_>>();
+    let name = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let name_chars_without_nul = name.len() - 1;
     let header_bytes = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let info_bytes = header_bytes
         .checked_add(
@@ -6060,13 +6065,13 @@ fn replace_manifest_from_exact_handle(
     // buffer suitably aligned instead of casting a byte-aligned allocation.
     let mut info = vec![0_usize; words];
     let rename = info.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: `info` is exactly the FILE_RENAME_INFO prefix plus the UTF-16
-    // filename payload. The handle was opened with DELETE access, and the
-    // destination is an absolute, non-NUL UTF-16 path.
+    // SAFETY: `info` is exactly the FILE_RENAME_INFO prefix plus the NUL-terminated
+    // UTF-16 filename payload. The handle was opened with DELETE access, and the
+    // destination is an absolute UTF-16 path.
     let status = unsafe {
         (*rename).Anonymous.ReplaceIfExists = true;
         (*rename).RootDirectory = std::ptr::null_mut();
-        (*rename).FileNameLength = u32::try_from(name.len() * std::mem::size_of::<u16>())
+        (*rename).FileNameLength = u32::try_from(name_chars_without_nul * std::mem::size_of::<u16>())
             .expect("bounded manifest path length fits u32");
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*rename).FileName.as_mut_ptr(), name.len());
         SetFileInformationByHandle(
