@@ -895,9 +895,19 @@ fn emits_the_selected_720p5994_constant_bitrate_transport_contract() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let mut datagram = [0_u8; 65_536];
-    receiver
-        .recv(&mut datagram)
-        .expect("the profile must emit its first transport datagram");
+    let warmup_deadline = Instant::now() + Duration::from_secs(8);
+    let mut warmup_tracker = ContinuityTracker::default();
+    loop {
+        let received = receiver
+            .recv(&mut datagram)
+            .expect("the profile must emit transport datagrams");
+        for packet in datagram[..received].chunks_exact(188) {
+            warmup_tracker.observe(packet);
+        }
+        if warmup_tracker.video_pts_delta_samples > 0 || Instant::now() >= warmup_deadline {
+            break;
+        }
+    }
     let started = Instant::now();
     let mut received_bytes = 0_u64;
     let mut null_packets = 0_u64;
@@ -3367,10 +3377,12 @@ fn pull_frame_matching(
 }
 
 fn test_root(label: &str) -> std::path::PathBuf {
+    static NEXT_ROOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let short_label: String = label.chars().take(24).collect();
     std::env::temp_dir().join(format!(
-        "townlight-engine-{label}-{}-{}",
+        "tl-eng-{short_label}-{}-{seq}",
         std::process::id(),
-        std::thread::current().name().unwrap_or("test")
     ))
 }
 #[test]
