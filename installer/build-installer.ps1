@@ -91,10 +91,10 @@ $contract = Join-Path $PSScriptRoot 'verify-contract.ps1'
 $innoScript = Join-Path $PSScriptRoot 'TownLightStation.iss'
 $operatorRoot = Join-Path $repository 'web\operator'
 $cargoWrapper = Join-Path $repository 'scripts\invoke-cargo.ps1'
-$installerName = 'TownLight-Station-0.1.0.16-x64-setup.exe'
+$installerName = 'TownLight-Station-0.1.0.17-x64-setup.exe'
 $publishedInstaller = Join-Path $outputDirectory $installerName
 $publishedManifest = Join-Path $outputDirectory 'candidate-manifest.json'
-$packageVersion = '0.1.0.16'
+$packageVersion = '0.1.0.17'
 $publishedProvenance = Join-Path $outputDirectory 'BUILD-PROVENANCE.txt'
 
 function Get-CanonicalPath([string]$Path) {

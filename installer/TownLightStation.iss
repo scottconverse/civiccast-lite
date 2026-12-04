@@ -93,7 +93,7 @@
 #endif
 
 #define ProductName "TownLight Station"
-#define ProductVersion "0.1.0.16"
+#define ProductVersion "0.1.0.17"
 #define ServiceName "TownLightStation"
 #define UpdaterServiceName "TownLightStationUpdater"
 #define GStreamerFile "gstreamer-1.0-msvc-x86_64-1.28.6.exe"
@@ -126,7 +126,7 @@ CloseApplications=yes
 RestartApplications=no
 UninstallDisplayName=TownLight Station
 UninstallDisplayIcon={app}\stationd.exe
-VersionInfoVersion=0.1.0.16
+VersionInfoVersion=0.1.0.17
 VersionInfoCompany=TownLight
 VersionInfoDescription=TownLight Station installer
 VersionInfoProductName=TownLight Station
@@ -166,8 +166,8 @@ const
   UpdaterServiceName = '{#UpdaterServiceName}';
   RuntimeSha256 = '{#GStreamerSha256}';
   CandidateCommit = '{#SourceCommit}';
-  // Strict SemVer Windows runtime authority for setup/updater receipts and generated manifests; four-part package 0.1.0.16 remains AppVersion/ProductVersion/VersionInfoVersion, Windows filename, and hosted candidate manifest.
-  RuntimeVersion = '0.1.16';
+  // Strict SemVer Windows runtime authority for setup/updater receipts and generated manifests; four-part package 0.1.0.17 remains AppVersion/ProductVersion/VersionInfoVersion, Windows filename, and hosted candidate manifest.
+  RuntimeVersion = '0.1.17';
   StationdSha256 = '{#StationdSha256}';
   ChannelWorkerSha256 = '{#ChannelWorkerSha256}';
   NasPublisherSha256 = '{#NasPublisherSha256}';
