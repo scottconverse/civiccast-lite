@@ -126,7 +126,7 @@ fn launches_handshakes_commands_and_cleanly_stops_the_real_worker() {
         CHANNEL_ID,
         &journal,
         output.local_addr().unwrap(),
-        OutputProfileId::Atsc720p5994,
+        OutputProfileId::Proof360p30,
         Duration::from_secs(30),
     );
     assert!(
