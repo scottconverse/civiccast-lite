@@ -47,6 +47,7 @@ The 3-, 6-, and 9-channel figures describe test tiers. Capacity depends on the m
 - [Technical user guide](docs/USER-MANUAL.md#technical-users)
 - [Architecture section](docs/USER-MANUAL.md#architecture) and [full architecture diagrams](docs/architecture/overview.md)
 - [Independent viewer portal setup](web/portal/README.md)
+- [Recover the project from GitHub](docs/RECOVERY.md)
 - [Build and package from source](docs/BUILDING.md), [contributing](CONTRIBUTING.md), and [project history](SEPARATION.md)
 - v0.1.0.16 first-party code and documentation use Apache-2.0. Bundled components retain their own terms. [Release license](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/LICENSE) · [Release third-party notices](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/THIRD-PARTY-NOTICES.md)
 - The `main` source branch has separate [code](LICENSE-CODE) and [documentation](LICENSE-DOCS) license files.
