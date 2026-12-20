@@ -1,12 +1,12 @@
 # CivicCast Lite user manual
 
-This guide covers the public [v0.1.0.16 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16), built from source commit `f4d94ea61f9ccf6670fe2f900b02b6303f862298`. Use the operator console to run the station. Viewers watch through an independently hosted website, a cable receiver, or a streaming provider.
+This guide covers the public [v0.1.0.17 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17), built from source commit `bf36fa881e2118d7f891fcf65aab8d92d5cf09be`. Use the operator console to run the station. Viewers watch through an independently hosted website, a cable receiver, or a streaming provider.
 
 ## New users
 
 ### Install and open the console
 
-Download the package for your station machine and `SHA256SUMS.txt` from the [release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16). Compare the downloaded file's SHA-256 digest with the matching line in the checksum file. Use `Get-FileHash -Algorithm SHA256 <file>` on Windows, `shasum -a 256 <file>` on macOS, or `sha256sum <file>` on Ubuntu. If the digest differs, download a fresh copy and check again before installing.
+Download the package for your station machine and `SHA256SUMS.txt` from the [release](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17). Compare the downloaded file's SHA-256 digest with the matching line in the checksum file. Use `Get-FileHash -Algorithm SHA256 <file>` on Windows, `shasum -a 256 <file>` on macOS, or `sha256sum <file>` on Ubuntu. If the digest differs, download a fresh copy and check again before installing.
 
 | Platform | Package and installation | Operator console on the station |
 | --- | --- | --- |
@@ -51,7 +51,7 @@ Prepare a new preview after editing the draft. **Schedule items** shows current 
 
 ### Upload a finished meeting to YouTube
 
-This feature belongs to the main branch and is absent from the v0.1.0.16 prerelease.
+Finished-meeting uploads are available starting in v0.1.0.17.
 
 1. In the media library, select a **ready** meeting recording.
 2. Open **Upload to YouTube**.
@@ -124,7 +124,7 @@ Journal manifests bind sealed and active files to their filesystem identities. A
 | Portal stays stale | Check the generated channel list, playlist and newest segments, then verify the server's MIME types and cache behavior. Resume playback manually if browser policy prevents autoplay. |
 | Sound continues but picture freezes | Capture the channel, precise time, source type, receiver, and whether another destination shows the same behavior. Keep the capture and corresponding logs together. |
 
-For capacity checks, record the package version, host, active channels, source types, destinations, and receiver results. See the [release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16) for current evidence and open checks.
+For capacity checks, record the package version, host, active channels, source types, destinations, and receiver results. See the [release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17) for current evidence and open checks.
 
 ## Architecture
 

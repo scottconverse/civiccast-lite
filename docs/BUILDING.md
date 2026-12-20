@@ -7,11 +7,11 @@ Clone `https://github.com/scottconverse/civiccast-lite.git` on a build host for 
 | Goal | Source revision | Package version | Runtime and updater version |
 | --- | --- | --- | --- |
 | Reproduce the published prerelease | Tag `v0.1.0.16` at `f4d94ea61f9ccf6670fe2f900b02b6303f862298` | `0.1.0.16` | `0.1.16` |
-| Evaluate the audited candidate (audit date 2026-12-19) | `main` at `e05c804c6704fdd8b292a39523db71dbd66a5004`, or the intended candidate commit | `0.1.0.17` | `0.1.17` |
+| Reproduce the v0.1.0.17 prerelease | Tag `v0.1.0.17` at `bf36fa881e2118d7f891fcf65aab8d92d5cf09be` | `0.1.0.17` | `0.1.17` |
 
-The `v0.1.0.16` tag is the published release. The `main` candidate is **unpublished**: building it produces an unsigned candidate until release signing and publication are completed, and it is not a v0.1.0.16 update. Keep published and candidate artifacts and verification records separate.
+Each release tag identifies its source revision. A new build produces a candidate for signing and testing. Use the published release assets to install a released version.
 
-The commands below reproduce `v0.1.0.16` from its tag. When evaluating the audited `0.1.0.17` candidate, check out the intended candidate commit before building and keep results bound to that exact commit. If `main` has advanced, select the revision explicitly.
+The command examples below use v0.1.0.16 as a historical reproducible build. To build v0.1.0.17, use its tag and matching package version.
 
 Git tracks the application, portal, operator console, lockfiles and packaging scripts. Build inputs also come from the tool and library publishers listed below. Station databases, test footage, saved credentials and private update keys are unnecessary for a build.
 
@@ -19,7 +19,7 @@ Git tracks the application, portal, operator console, lockfiles and packaging sc
 
 For the published v0.1.0.16 revision, dispatch the Build installers workflow with `--ref v0.1.0.16` and `-f version=0.1.0.16`, or select the tag or a branch at the same commit. The Windows, macOS and Ubuntu jobs check out that revision. The Windows job checks that the dispatch version matches `installer/TownLightStation.iss`. [Run Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) · [Tagged workflow source](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/.github/workflows/build-installers.yml)
 
-For the audited `0.1.0.17` candidate, select a workflow ref that resolves to `e05c804c6704fdd8b292a39523db71dbd66a5004` (or the intended candidate commit) and dispatch `-f version=0.1.0.17`. On that revision, the workflow input default is `0.1.0.17`, the Windows job checks it against `installer/TownLightStation.iss` (`0.1.0.17`), and runtime/updater receipts use `0.1.17`. Do not use that candidate default against a `v0.1.0.16` checkout.
+For v0.1.0.17, select `--ref v0.1.0.17` and dispatch `-f version=0.1.0.17`. Its setup version is `0.1.0.17`, and runtime and updater receipts use `0.1.17`.
 
 Each package carries `BUILD-PROVENANCE.txt` with the source commit, ref, platform, timestamp and workflow run. Hosted macOS and Ubuntu package names include the first nine characters of the commit. The release uses shorter download names.
 
@@ -31,7 +31,7 @@ Select `use_signed_gstreamer` to embed the exact re-signed Windows GStreamer ins
 
 ## Windows x64
 
-These steps build the checked-out revision. Use the `v0.1.0.16` tag for the published package, or the intended candidate commit for an unpublished `0.1.0.17` build.
+These steps build the checked-out revision. Use the `v0.1.0.16` tag for the published package, or the intended candidate commit for a `0.1.0.17` build.
 
 1. Install Rust using [rustup](https://rustup.rs/) and select `rustup toolchain install 1.97.1-x86_64-pc-windows-msvc`. Install [Node.js 22](https://nodejs.org/dist/latest-v22.x/), including npm. The reference host used Node.js 22.23.5. The Windows build rebuilds the console using its npm lockfile.
 2. Install [Visual Studio 2022 Build Tools 17.14](https://learn.microsoft.com/en-us/visualstudio/releases/2022/release-history) at the standard Build Tools path. The reference host used 17.14.41 (17.14.37710.0). Choose x64/x86 MSVC v143 14.44 and the Windows SDK 10.0.26100 components (`Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64`, `Microsoft.VisualStudio.Component.Windows11SDK.26100`). The packager checks the exact MSVC tool directory `14.44.35207` and compiler file version `14.44.35229.0`.

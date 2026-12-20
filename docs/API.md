@@ -1,6 +1,6 @@
 # CivicCast Lite loopback API
 
-This reference describes the internal HTTP API consumed by the bundled operator console and local station tooling. It was checked against the source tree at `e05c804c6704fdd8b292a39523db71dbd66a5004` on 2026-12-19. Candidate-only routes are marked where they are absent from the published `v0.1.0.16` tag.
+This reference describes the internal HTTP API consumed by the bundled operator console and local station tooling at tag `v0.1.0.17` (`bf36fa8`).
 
 The listener is loopback-only, and this is not a public internet API. `/api/v1` is a route namespace, not a published compatibility guarantee: route shapes, role checks, validation, and limits can change with the source revision. Use the behavior and tests at the checked-out revision as the final authority.
 
@@ -121,7 +121,7 @@ The main dispatcher is in `crates/station-api/src/lib.rs`. The table lists repre
 | As-run reporting | `GET /api/v1/reporting/as-run/{channel_id}?limit=...` with optional `cursor`; `GET .../{channel_id}/export.csv`; `GET .../{channel_id}/export.xmltv` | Setup Admin or Meeting Operator. Page limits are bounded by the storage contract; exports return CSV or XMLTV with attachment headers. |
 | Automation | `GET /api/v1/automation/adapters`; `GET /api/v1/automation/policies`; `GET /api/v1/automation/policies/{policy_id}`, `/status`, `/history?limit=`; `PUT /api/v1/automation/policies/{policy_id}`; `GET /api/v1/automation/jobs/{job_id}` | Reads allow Setup Admin or Meeting Operator. Policy writes require Setup Admin. |
 | Publishing authority | `GET /api/v1/publishing/accounts`; `GET/PUT /api/v1/publishing/accounts/{account_id}`; `PUT/DELETE .../accounts/{account_id}/credential`; `GET .../accounts/{account_id}/history?limit=`; `GET /api/v1/publishing/targets`; `GET/PUT /api/v1/publishing/targets/{target_id}`; `GET .../targets/{target_id}/history?limit=`; `POST .../targets/{target_id}/assets/{asset_sha256}/jobs`; `GET .../targets/{target_id}/jobs/{job_id}`; `GET .../targets/{target_id}/jobs?limit=` | Account and target reads allow Setup Admin or Meeting Operator; writes and credential changes require Setup Admin. Execution requests require Publish Operator or Setup Admin. Execution job reads allow Setup Admin or Meeting Operator. Execution requests are bodyless. |
-| YouTube uploads (candidate only) | `GET/DELETE /api/v1/youtube-uploads/connection`; `POST /api/v1/youtube-uploads/connection/start`; `GET/POST /api/v1/youtube-uploads/jobs`; `GET /api/v1/youtube-uploads/jobs/{job_id}`; `POST /api/v1/youtube-uploads/jobs/{job_id}/recheck` | Present on `main` and in the unpublished v0.1.0.17 candidate; absent from published v0.1.0.16. Connection start and delete require Setup Admin; connection reads and job reads/uploads allow Setup Admin or Meeting Operator. |
+| YouTube uploads | `GET/DELETE /api/v1/youtube-uploads/connection`; `POST /api/v1/youtube-uploads/connection/start`; `GET/POST /api/v1/youtube-uploads/jobs`; `GET /api/v1/youtube-uploads/jobs/{job_id}`; `POST /api/v1/youtube-uploads/jobs/{job_id}/recheck` | Introduced in v0.1.0.17. Connection start and delete require Setup Admin; connection reads and job reads/uploads allow Setup Admin or Meeting Operator. |
 | Alerts and operations | `GET/PUT /api/v1/alert-channels`; `POST /api/v1/alert-channels/{channel_id}/test`; `GET /api/v1/alert-rules`; `PUT /api/v1/alert-rules/{rule_id}`; `GET /api/v1/alert-deliveries`; `GET /api/v1/alerts`; `POST /api/v1/alerts/{alert_id}/acknowledge`; `GET /api/v1/system-resources/latest`; `GET /api/v1/self-tests`; `POST /api/v1/self-tests/run?kind=daily` (or `weekly`); `GET /api/v1/self-test-schedules`; `PUT /api/v1/self-test-schedules/{kind}` (`daily` or `weekly`) | Authenticated; the current handlers do not add role checks to these routes. Server-derived actor fields are used where the handler accepts an authenticated body. |
 | Updates and support bundles | `GET /api/v1/updates/status`; `POST /api/v1/updates/check`, `/stage`, `/prepare`; `POST /api/v1/updates/apply`; `GET /api/v1/updates/release-notes?version=`; `POST /api/v1/support-bundles`; `GET /api/v1/support-bundles/{bundle_id}/download` | Authenticated. Release notes are returned as `text/markdown`; support bundle downloads are ZIP attachments. Do not put station credentials or private data into support artifacts. |
 
@@ -259,9 +259,9 @@ Content-Length: <image-byte-length>
 
 This route accepts the raw image body, not multipart form data. The station bounds dimensions and decodes the image before admission, and returns the derived managed image identity. Keep the body within the route's 8 MiB limit.
 
-### Enqueue a finished-meeting YouTube upload (candidate only)
+### Enqueue a finished-meeting YouTube upload
 
-The following routes are part of the unpublished v0.1.0.17 candidate. Connection start requires Setup Admin and must be initiated from the station console because it completes an OAuth loopback callback. Its response contains an `authorization_url`; treat that URL and the client secret as credentials.
+The following routes are part of v0.1.0.17. Connection start requires Setup Admin and must be initiated from the station console because it completes an OAuth loopback callback. Its response contains an `authorization_url`; treat that URL and the client secret as credentials.
 
 ```http
 POST /api/v1/youtube-uploads/jobs HTTP/1.1
@@ -286,7 +286,7 @@ Job views report the original `channel_id` and, when available, `channel_title`.
 
 - `crates/station-api/src/lib.rs` — HTTP parsing, dispatch, auth-gated routes, body limits, response and error envelopes
 - `crates/station-api/src/auth.rs` — session cookies, CSRF, boot binding, login/bootstrap/recovery, password and role checks
-- `crates/station-api/src/youtube_uploads.rs` — candidate-only YouTube connection and upload routes
+- `crates/station-api/src/youtube_uploads.rs` — YouTube connection and upload routes
 - `web/operator/src/api-client.ts` and `web/operator/src/auth-contract.ts` — bundled console request headers, CSRF handling, and auth-gate behavior
 - `docs/cg-image-assets.md` — managed CG image admission and storage boundary
 - `crates/station-api/src/lib.rs` tests — transport, auth, CSRF, body-limit, revision, role, and route-family behavior

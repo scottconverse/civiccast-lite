@@ -2,17 +2,17 @@
 
 Only entries under a versioned release heading describe published releases. `main` work stays under an unreleased candidate heading until the release is built, verified, signed where required, and published.
 
-## [v0.1.0.17 — unreleased candidate](https://github.com/scottconverse/civiccast-lite/compare/v0.1.0.16...e05c804)
+## [v0.1.0.17](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17)
 
-**Status:** Unpublished v0.1.0.17 candidate. The December 19, 2026 audit used `e05c804` as its baseline.
+Published as a prerelease from `bf36fa8`. The December 19, 2026 audit used `e05c804` as its baseline.
 
 ### Added
 
-- Resumable YouTube uploads for finished meetings from ready managed media, including a channel-bound OAuth connection flow and upload enqueue/status views. These routes and console workflows are present on `main` and absent from the published v0.1.0.16 package.
+- Resumable YouTube uploads for finished meetings from ready managed media, including a channel-bound OAuth connection flow and upload enqueue/status views. This release introduces these routes and console workflows.
 
 ### Changed
 
-- Installer, hosted-build workflow, and related sandbox and proof scripts identify package version `0.1.0.17` (runtime and updater version `0.1.17`). This changes the unpublished candidate only; the published release remains v0.1.0.16.
+- Installer, hosted-build workflow, and related sandbox and proof scripts identify package version `0.1.0.17` (runtime and updater version `0.1.17`).
 
 ### Fixed
 
@@ -21,7 +21,7 @@ Only entries under a versioned release heading describe published releases. `mai
 - Refresh schedule timing before takes, skip repeated initialization on verified steady-state database opens, and let finished-meeting uploads progress during other publishing work.
 - Bound YouTube processing attempts, preserve the original destination for previous jobs, and require fresh confirmation after a definite connection rejection.
 - Run relevant pull-request checks for operator-console and binary-only changes.
-- Changes merged at `94abe74` address Windows Rust kernel CI startup and the five reported Windows workspace test failures. They are part of the unpublished candidate and are not included in v0.1.0.16.
+- Changes merged at `94abe74` address Windows Rust kernel CI startup and the five reported Windows workspace test failures.
 
 ## [v0.1.0.16](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
 
@@ -67,7 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Inherited unreleased changes at separation
 
-> Historical Townlight Station notes inherited at separation. They are retained as recorded and are not CivicCast Lite release notes for v0.1.0.16 or the unpublished v0.1.0.17 candidate.
+> Historical Townlight Station notes inherited at separation. They are retained as recorded and are not CivicCast Lite release notes for v0.1.0.16 or v0.1.0.17.
 
 ### Changed
 

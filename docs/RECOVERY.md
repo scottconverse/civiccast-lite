@@ -4,20 +4,20 @@ The [CivicCast Lite repository](https://github.com/scottconverse/civiccast-lite)
 
 ## Install the published prerelease
 
-Download the installer and SHA256SUMS.txt from the [v0.1.0.16 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16). It provides Windows x64, Apple silicon macOS, and Ubuntu 26.04 amd64 packages. The release source is tag v0.1.0.16 at commit f4d94ea61f9ccf6670fe2f900b02b6303f862298. Verify the download and create a new operator using the [user manual](USER-MANUAL.md). The Mac download is Developer ID-signed, notarized, and stapled.
+Download the installer and SHA256SUMS.txt from the [v0.1.0.17 prerelease](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17). It provides Windows x64, Apple silicon macOS, and Ubuntu 26.04 amd64 packages. The release source is tag v0.1.0.17 at commit bf36fa881e2118d7f891fcf65aab8d92d5cf09be. Verify the download and create a new operator using the [user manual](USER-MANUAL.md). The Mac download is Developer ID-signed, notarized, and stapled.
 
 ## Resume development or rebuild a candidate
 
 Clone https://github.com/scottconverse/civiccast-lite.git and use main for continued development. Record the exact commit before building. Read [AGENTS.md](../AGENTS.md), the [build guide](BUILDING.md), and the [architecture overview](architecture/overview.md).
 
-The v0.1.0.17 candidate baseline is e05c804c6704fdd8b292a39523db71dbd66a5004. A clean [GitHub-hosted installer run](https://github.com/scottconverse/civiccast-lite/actions/runs/47419149608) built Windows x64, Apple silicon macOS, and Ubuntu 26.04 amd64. GitHub no longer retains the artifacts from that run. Build new artifacts by dispatching [Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) from a branch at the intended commit, using the corresponding version input. For the v0.1.0.17 baseline, use 0.1.0.17. For the verified signed Windows GStreamer input, enable use_signed_gstreamer. That redistributable is a [v0.1.0.13 release asset](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.13).
+To reproduce the release build, dispatch [Build installers](https://github.com/scottconverse/civiccast-lite/actions/runs/50592204542) at tag `v0.1.0.17` with `version=0.1.0.17`. For the verified signed Windows GStreamer input, enable `use_signed_gstreamer`. That redistributable is a [v0.1.0.13 release asset](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.13).
 
-A successful candidate build is one stage of release work. The public download still comes from v0.1.0.16. Use release assets for durable installer downloads and Actions artifacts for temporary build outputs.
+Use release assets for durable installer downloads and Actions artifacts for temporary build outputs.
 
 ## Access for signing and publishing
 
 - Windows uses the [CivicCast signing workflow](https://github.com/scottconverse/civiccast/actions/workflows/sign-native-installer.yml) and the project Azure Trusted Signing profile. An authorized maintainer can follow the signing and assembly steps in the [build guide](BUILDING.md).
-- macOS uses the [CivicCast Lite signing repository](https://github.com/scottconverse-apps/civiccast-lite-macos-signing) with Apple Developer ID and Apple notarization credentials managed in the GitHub organization. The [v0.1.0.16 signing run](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/47208804968) passed notarization and Gatekeeper. The [v0.1.0.17 signing attempt](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/47419379928) failed. Review the run before signing another candidate, and confirm the workflow pins the intended source commit.
+- macOS uses the [CivicCast Lite signing repository](https://github.com/scottconverse-apps/civiccast-lite-macos-signing) with Apple Developer ID and Apple notarization credentials managed in the GitHub organization. Dispatch the workflow with the exact product release tag. [v0.1.0.17 signing run](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/50592204573)
 - Signing and publication depend on access to those GitHub and signing accounts. Keep credentials in the configured secret stores. The source checkout needs no machine-local signing keys.
 
 ## Station data
