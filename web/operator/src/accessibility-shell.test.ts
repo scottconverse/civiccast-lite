@@ -10,6 +10,8 @@ const captionTracks = readFileSync(new URL("./caption-tracks.tsx", import.meta.u
 const recordings = readFileSync(new URL("./recordings.tsx", import.meta.url), "utf8");
 const commissioning = readFileSync(new URL("./commissioning.tsx", import.meta.url), "utf8");
 const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+const auth = readFileSync(new URL("./auth.tsx", import.meta.url), "utf8");
+const distribution = readFileSync(new URL("./distribution.tsx", import.meta.url), "utf8");
 
 test("station shell exposes current-page semantics and moves focus with routed content", () => {
   assert.match(shell, /className="skip-link" href="#station-workspace"/);
@@ -104,4 +106,47 @@ test("operator state changes expose stable assistive-technology semantics", () =
   assert.match(commissioning, /aria-controls=\{.*commission-evidence/);
   assert.match(commissioning, /id=\{.*commission-evidence/);
   assert.match(commissioning, /commission-evidence-\$\{checkIndex\}/);
+});
+
+test("authenticated shell reserves space for the session bar above the scrollable sidebar", () => {
+  assert.match(styles, /--session-bar-height:52px;/);
+  assert.match(styles, /\.auth-session-bar \{[^}]*position:sticky; top:0;[^}]*height:var\(--session-bar-height\);/);
+  assert.match(styles, /\.sidebar \{[^}]*inset:var\(--session-bar-height\) auto 0 0;[^}]*overflow-y:auto;/);
+  assert.match(styles, /\.workspace \{[^}]*min-height:calc\(100vh - var\(--session-bar-height\)\);/);
+  assert.match(styles, /\.auth-brand \.eyebrow \{ color:var\(--lime\); \}/);
+  assert.match(styles, /\.auth-password-panel \{[^}]*margin-left:238px;/);
+  assert.match(styles, /\.auth-session-error \{[^}]*margin-left:238px;/);
+  assert.match(styles, /@media \(max-width:760px\) \{ \.auth-session-bar \{ position:relative; height:auto; min-height:var\(--session-bar-height\); \}/);
+});
+
+test("first-run and overview copy are platform-neutral and not time-locked", () => {
+  assert.match(shell, /Set up this CivicCast Lite station, verify its local services, and put the first channel on air\./);
+  assert.doesNotMatch(shell, /Commission this Windows broadcast appliance/);
+  assert.match(shell, /<h1>Station overview<\/h1>/);
+  assert.doesNotMatch(shell, /<h1>Good evening\.<\/h1>/);
+});
+
+test("distribution controls use shared button and feedback styles with responsive actions", () => {
+  assert.match(distribution, /<button className="primary" disabled=\{busy \|\| configured === null \|\| !url\.trim\(\)\}>Save destination<\/button>/);
+  assert.match(distribution, /<button type="button" className="secondary" disabled=\{busy \|\| configured === null\}/);
+  assert.match(distribution, /className="error-box distribution-error" role="alert"/);
+  assert.match(distribution, /className="notice" role="status"/);
+  assert.match(distribution, /className="button-row distribution-actions"/);
+  assert.match(distribution, /if \(selectedChannel\.current !== requestChannel \|\| !requestGate\.current\.accepts\(request, requestChannel\)\) return;/);
+  assert.match(distribution, /setConfigured\(null\);/);
+  assert.match(styles, /\.distribution-actions \{ justify-content:flex-start; flex-wrap:wrap; \}/);
+  assert.match(styles, /\.distribution-actions \{ display:grid; grid-template-columns:1fr; \}/);
+});
+
+test("failed alert acknowledgement stays visible and offers a retry", () => {
+  assert.match(shell, /setAlertError\(\{ eventId, message: problem instanceof Error \? problem\.message/);
+  assert.match(shell, /alert-acknowledge-error error-box" role="alert"/);
+  assert.match(shell, /Retry acknowledgement/);
+  assert.match(shell, /firing\.some\(\(alert\) => alert\.event_id === alertError\.eventId\)/);
+});
+
+test("sign-out failures render near the session bar instead of silently rejecting", () => {
+  assert.match(auth, /async function logout\(\) \{[\s\S]*?setLogoutError\(problem instanceof Error/);
+  assert.match(auth, /auth-session-error error-box" role="alert"/);
+  assert.match(auth, /disabled=\{logoutBusy\}/);
 });

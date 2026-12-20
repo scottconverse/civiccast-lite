@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { apiRequest } from "./api-client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LatestRequestGate, apiRequest } from "./api-client";
 import {
   AUTOMATION_FEATURES,
   adaptersForFeature,
@@ -19,28 +19,54 @@ export function AutomationPanel() {
   const [policies, setPolicies] = useState<AutomationFeaturePolicy[]>([]);
   const [statuses, setStatuses] = useState<Record<string, AutomationPolicyStatus>>({});
   const [setupAdmin, setSetupAdmin] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyFeature, setBusyFeature] = useState<AutomationFeature | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const requestGate = useRef(new LatestRequestGate());
 
-  const load = useCallback(async () => {
-    const [nextAdapters, nextPolicies, session] = await Promise.all([
-      apiRequest<AutomationAdapterDescriptor[]>("/api/v1/automation/adapters"),
-      apiRequest<AutomationFeaturePolicy[]>("/api/v1/automation/policies"),
-      apiRequest<OperatorSession>("/api/v1/auth/session"),
-    ]);
-    const nextStatuses = Object.fromEntries(await Promise.all(nextPolicies.map(async (policy) => [
-      policy.feature,
-      await apiRequest<AutomationPolicyStatus>(`/api/v1/automation/policies/${encodeURIComponent(policy.policy_id)}/status`),
-    ])));
-    setAdapters(nextAdapters);
-    setPolicies(nextPolicies);
-    setStatuses(nextStatuses);
-    setSetupAdmin(session.session.roles.includes("setup_admin"));
+  const load = useCallback(async (): Promise<boolean> => {
+    const request = requestGate.current.begin("automation");
+    setLoading(true);
+    setLoaded(false);
+    setLoadError(null);
+    setError(null);
+    setMessage(null);
+    try {
+      const [nextAdapters, nextPolicies, session] = await Promise.all([
+        apiRequest<AutomationAdapterDescriptor[]>("/api/v1/automation/adapters"),
+        apiRequest<AutomationFeaturePolicy[]>("/api/v1/automation/policies"),
+        apiRequest<OperatorSession>("/api/v1/auth/session"),
+      ]);
+      const nextStatuses = Object.fromEntries(await Promise.all(nextPolicies.map(async (policy) => [
+        policy.feature,
+        await apiRequest<AutomationPolicyStatus>(`/api/v1/automation/policies/${encodeURIComponent(policy.policy_id)}/status`),
+      ])));
+      if (!requestGate.current.accepts(request, "automation")) return false;
+      setAdapters(nextAdapters);
+      setPolicies(nextPolicies);
+      setStatuses(nextStatuses);
+      setSetupAdmin(session.session.roles.includes("setup_admin"));
+      setLoaded(true);
+      setLoading(false);
+      return true;
+    } catch (problem) {
+      if (!requestGate.current.accepts(request, "automation")) return false;
+      setLoaded(false);
+      setLoading(false);
+      setLoadError(problem instanceof Error ? problem.message : "Automation authority could not be read.");
+      return false;
+    }
   }, []);
 
   useEffect(() => {
-    void load().catch((problem) => setError(problem instanceof Error ? problem.message : "Automation authority could not be read."));
+    setLoaded(false);
+    setLoading(true);
+    setLoadError(null);
+    void load();
+    return () => { requestGate.current.invalidate(); };
   }, [load]);
 
   const byFeature = useMemo(() => new Map(policies.map((policy) => [policy.feature, policy])), [policies]);
@@ -48,7 +74,7 @@ export function AutomationPanel() {
   async function save(feature: AutomationFeature, adapterId: string, configurationHash: string) {
     const policy = byFeature.get(feature);
     const blocked = automationPolicyMutationReason(adapters, feature, adapterId, configurationHash);
-    if (blocked || !setupAdmin) return;
+    if (blocked || !loaded || !setupAdmin || busyFeature !== null) return;
     setBusyFeature(feature); setError(null); setMessage(null);
     try {
       const policyId = policy?.policy_id ?? crypto.randomUUID();
@@ -62,29 +88,39 @@ export function AutomationPanel() {
           expected_revision: policy?.revision ?? null,
         }),
       });
-      await load();
-      setMessage(`${automationFeatureLabel(feature)} policy saved. Connection evidence must be produced by the trusted adapter test.`);
+      const refreshed = await load();
+      if (refreshed) {
+        setMessage(`${automationFeatureLabel(feature)} policy saved. Connection evidence must be produced by the trusted adapter test.`);
+      }
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "Automation policy could not be saved.");
-    } finally { setBusyFeature(null); }
+    } finally {
+      setBusyFeature(null);
+    }
   }
 
   return <>
-    <header className="page-header"><div><p className="eyebrow">Server-authoritative automation</p><h1>Models and adapters</h1><p>Choose the adapter for each feature. A saved selection is not ready until a trusted connection test proves the exact installed candidate and configuration.</p></div><div className="header-actions"><button className="secondary" onClick={() => void load()} disabled={busyFeature !== null}>Refresh authority</button></div></header>
-    {error && <div className="error-box" role="alert">{error}</div>}
-    {message && <div className="notice" role="status">{message}</div>}
-    <section className="automation-grid" aria-label="Automation feature policies">
-      {AUTOMATION_FEATURES.map((feature) => <AutomationFeatureCard
-        key={feature}
-        feature={feature}
-        adapters={adaptersForFeature(adapters, feature)}
-        policy={byFeature.get(feature) ?? null}
-        status={statuses[feature] ?? null}
-        canWrite={setupAdmin}
-        busy={busyFeature === feature}
-        onSave={save}
-      />)}
-    </section>
+    <header className="page-header"><div><p className="eyebrow">Server-authoritative automation</p><h1>Models and adapters</h1><p>Choose the adapter for each feature. A saved selection is not ready until a trusted connection test proves the exact installed candidate and configuration.</p></div><div className="header-actions"><button className="secondary" onClick={() => void load()} disabled={loading || busyFeature !== null}>{loading ? "Refreshing…" : "Refresh authority"}</button></div></header>
+    {loading ? <section className="panel" aria-live="polite"><div className="boot-line"><i /></div><p className="muted">Reading automation adapters, feature policies, session roles, and connection evidence…</p></section> : !loaded ? <section className="panel">
+      <p className="muted">Automation authority has not been confirmed. Model choices, role loss, and policy status stay hidden until the current server read succeeds.</p>
+      {loadError && <div className="error-box" role="alert">{loadError}</div>}
+      <button className="secondary" onClick={() => void load()}>Retry automation authority</button>
+    </section> : <>
+      {error && <div className="error-box" role="alert">{error}</div>}
+      {message && <div className="notice" role="status">{message}</div>}
+      <section className="automation-grid" aria-label="Automation feature policies">
+        {AUTOMATION_FEATURES.map((feature) => <AutomationFeatureCard
+          key={feature}
+          feature={feature}
+          adapters={adaptersForFeature(adapters, feature)}
+          policy={byFeature.get(feature) ?? null}
+          status={statuses[feature] ?? null}
+          canWrite={setupAdmin}
+          busy={busyFeature === feature}
+          onSave={save}
+        />)}
+      </section>
+    </>}
   </>;
 }
 

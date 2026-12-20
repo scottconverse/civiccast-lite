@@ -127,14 +127,46 @@ pub(super) fn route(
                     Ok(value) => value,
                     Err(()) => return error_response(400, "invalid_request", "Invalid request"),
                 };
-                if asset_id.as_deref().is_some_and(|id| !valid_id(id)) {
+                let channel_id = match query_single(query, "channel_id") {
+                    Ok(value) => value,
+                    Err(()) => return error_response(400, "invalid_request", "Invalid request"),
+                };
+                let exclude_channel_id = match query_single(query, "exclude_channel_id") {
+                    Ok(value) => value,
+                    Err(()) => return error_response(400, "invalid_request", "Invalid request"),
+                };
+                if asset_id.as_deref().is_some_and(|id| !valid_id(id))
+                    || channel_id.as_deref().is_some_and(|id| !valid_id(id))
+                    || exclude_channel_id
+                        .as_deref()
+                        .is_some_and(|id| !valid_id(id))
+                    || (channel_id.is_some() && asset_id.is_none())
+                    || (exclude_channel_id.is_some() && asset_id.is_none())
+                    || (channel_id.is_some() && exclude_channel_id.is_some())
+                {
                     return error_response(400, "invalid_request", "Invalid request");
                 }
-                match api.storage.list_youtube_uploads(asset_id.as_deref()) {
-                    Ok(jobs) => {
-                        let latest = jobs.into_iter().next();
-                        serialized_response(200, &latest)
+                let result = match (
+                    asset_id.as_deref(),
+                    channel_id.as_deref(),
+                    exclude_channel_id.as_deref(),
+                ) {
+                    (Some(asset), Some(channel), None) => {
+                        api.storage.get_youtube_upload_for_channel(asset, channel)
                     }
+                    (Some(asset), None, Some(excluded)) => api
+                        .storage
+                        .get_latest_youtube_upload_excluding_channel(asset, excluded),
+                    (asset, None, None) => api
+                        .storage
+                        .list_youtube_uploads(asset)
+                        .map(|jobs| jobs.into_iter().next()),
+                    _ => {
+                        return error_response(400, "invalid_request", "Invalid request");
+                    }
+                };
+                match result {
+                    Ok(job) => serialized_response(200, &job),
                     Err(err) => storage_error(err),
                 }
             }
@@ -165,20 +197,38 @@ pub(super) fn route(
         };
     }
 
-    if let Some(id) = clean_path
+    if let Some(rest) = clean_path
         .strip_prefix(JOBS_PATH)
         .and_then(|rest| rest.strip_prefix('/'))
     {
+        if let Some((id, action)) = rest.split_once('/') {
+            if action != "recheck" {
+                return error_response(404, "not_found", "Not found");
+            }
+            if method != "POST" {
+                return method_not_allowed();
+            }
+            if !is_publishing_reader(actor) {
+                return publishing_reader_required();
+            }
+            if !valid_id(id) {
+                return error_response(400, "invalid_request", "Invalid request");
+            }
+            return match api.storage.recheck_youtube_upload(id) {
+                Ok(job) => serialized_response(200, &job),
+                Err(err) => storage_error(err),
+            };
+        }
         if method != "GET" {
             return method_not_allowed();
         }
         if !is_publishing_reader(actor) {
             return publishing_reader_required();
         }
-        if !valid_id(id) {
+        if !valid_id(rest) {
             return error_response(400, "invalid_request", "Invalid request");
         }
-        return match api.storage.get_youtube_upload(id) {
+        return match api.storage.get_youtube_upload(rest) {
             Ok(Some(job)) => serialized_response(200, &job),
             Ok(None) => error_response(404, "not_found", "Not found"),
             Err(err) => storage_error(err),
@@ -616,6 +666,12 @@ fn storage_error(err: String) -> ApiResponse {
         "invalid_upload" => error_response(422, "invalid_upload", "Invalid upload"),
         "asset_unavailable" => error_response(422, "asset_unavailable", "Asset unavailable"),
         "connection_changed" => error_response(409, "connection_changed", "Connection changed"),
+        "upload_not_found" => error_response(404, "not_found", "Not found"),
+        "processing_recheck_unavailable" => error_response(
+            409,
+            "processing_recheck_unavailable",
+            "Only a review-state upload with a known video for the connected destination can be checked again.",
+        ),
         _ => error_response(500, "internal_error", "Internal server error"),
     }
 }
@@ -684,6 +740,9 @@ fn valid_channel_id(value: &str) -> bool {
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
+
+#[cfg(test)]
+mod fixture_tests;
 
 #[cfg(test)]
 mod tests {

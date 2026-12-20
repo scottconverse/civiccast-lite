@@ -1,5 +1,6 @@
 // @ts-nocheck
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   authenticatedRequestInit,
@@ -108,4 +109,32 @@ test("bootstrap recovery codes are retained before session confirmation and surv
     /transient session confirmation failure/,
   );
   assert.deepEqual(events, ["codes-retained", "session-verification"]);
+});
+
+test("api client maps transport and non-JSON failures without raw HTTP fallback copy", () => {
+  const source = readFileSync(new URL("./api-client.ts", import.meta.url), "utf8");
+  assert.match(source, /STATION_UNREACHABLE_MESSAGE = "The station service did not respond\. Check that CivicCast Lite is running, then try again\."/);
+  assert.match(source, /status === 0 \|\| status >= 500 \? STATION_UNREACHABLE_MESSAGE : STATION_REQUEST_FAILED_MESSAGE/);
+  assert.match(source, /if \(isAbort\(problem\)\) throw problem;/);
+  assert.match(source, /throw new ApiError\(0, STATION_UNREACHABLE_MESSAGE, "station_unreachable"\)/);
+  assert.match(source, /throw new ApiError\(response\.status, apiErrorMessage\(response\.status, errorBody\?\.detail \?\? errorBody\?\.message \?\? nested\?\.message\)/);
+  assert.doesNotMatch(source, /Request failed with HTTP/);
+});
+
+test("channel-scoped request gate rejects stale keys and invalidated requests", () => {
+  const source = readFileSync(new URL("./api-client.ts", import.meta.url), "utf8");
+  assert.match(source, /class LatestRequestGate/);
+  assert.match(source, /begin\(key: string\): number/);
+  assert.match(source, /accepts\(request: number, key: string\): boolean \{[\s\S]*?request === this\.latestRequest && key === this\.latestKey/);
+  assert.match(source, /invalidate\(\): void \{[\s\S]*?this\.latestKey = null/);
+});
+
+test("auth boundary renders a red retry state for initial outages and catches sign-out failures", () => {
+  const source = readFileSync(new URL("./auth.tsx", import.meta.url), "utf8");
+  assert.match(source, /if \(gateError && !session\) return <AuthConnectionError/);
+  assert.match(source, /<div className="error-box" role="alert">\{message\}<\/div>/);
+  assert.match(source, /<button className="primary wide" autoFocus onClick=\{onRetry\}>Retry connection<\/button>/);
+  assert.match(source, /setLogoutError\(problem instanceof Error \? problem\.message/);
+  assert.match(source, /auth-session-error error-box" role="alert"/);
+  assert.match(source, /disabled=\{logoutBusy\}>\{logoutBusy \? "Signing out…" : "Sign out"\}/);
 });

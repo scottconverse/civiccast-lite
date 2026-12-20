@@ -52,6 +52,7 @@ pub(crate) enum UploadProgress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessingState {
     Processing,
+    Missing,
     Ready,
     Rejected,
 }
@@ -533,7 +534,7 @@ fn parse_processing(
         .ok_or(UploadError::InvalidResponse)?;
 
     if items.is_empty() {
-        return Ok(ProcessingState::Processing);
+        return Ok(ProcessingState::Missing);
     }
     if items.len() != 1 {
         return Err(UploadError::InvalidResponse);
@@ -844,6 +845,9 @@ fn percent_encode_into(value: &str, out: &mut String) {
 fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
+
+#[cfg(test)]
+mod fixture_tests;
 
 #[cfg(test)]
 mod tests {

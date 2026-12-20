@@ -80,6 +80,10 @@ pub struct YouTubeUploadJobView {
     pub visibility: String,
     pub watch_url: Option<String>,
     pub failure: Option<String>,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub channel_title: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,12 +91,40 @@ struct UploadJob {
     view: YouTubeUploadJobView,
     prefs: YouTubeUploadPreferences,
     channel_id: String,
+    #[serde(default)]
+    channel_title: Option<String>,
     media_hash: Option<String>,
     session: Option<String>,
     final_started: bool,
     video_id: Option<String>,
     next_attempt_ms: i64,
     failures: u32,
+    #[serde(default)]
+    processing_started_at_ms: Option<i64>,
+    #[serde(default)]
+    processing_deadline_ms: Option<i64>,
+    #[serde(default)]
+    processing_attempts: u32,
+}
+
+impl UploadJob {
+    fn hydrate_view(&mut self) {
+        if self.channel_id.is_empty() && !self.view.channel_id.is_empty() {
+            self.channel_id = self.view.channel_id.clone();
+        }
+        if self.view.channel_id.is_empty() {
+            self.view.channel_id = self.channel_id.clone();
+        }
+        if self.view.channel_title.is_none() {
+            self.view.channel_title = self.channel_title.clone();
+        }
+    }
+}
+
+fn parse_upload_job(document: &str) -> Result<UploadJob, serde_json::Error> {
+    let mut job: UploadJob = serde_json::from_str(document)?;
+    job.hydrate_view();
+    Ok(job)
 }
 
 fn protected_text(plaintext: &str) -> Result<String, String> {
@@ -191,8 +223,57 @@ impl StationStore {
         bind_text(self.database, raw, 1, &c_string(job_id, "job_id")?)?;
         match unsafe { sqlite3_step(raw) } {
             SQLITE_ROW => {
-                let job: UploadJob =
-                    serde_json::from_str(&column_text(raw, 0)?).map_err(|e| e.to_string())?;
+                let job = parse_upload_job(&column_text(raw, 0)?).map_err(|e| e.to_string())?;
+                Ok(Some(job.view))
+            }
+            SQLITE_DONE => Ok(None),
+            _ => Err(sqlite_error(self.database)),
+        }
+    }
+
+    pub fn get_youtube_upload_for_channel(
+        &self,
+        asset_id: &str,
+        channel_id: &str,
+    ) -> Result<Option<YouTubeUploadJobView>, String> {
+        let statement = self.prepare(
+            "SELECT document FROM youtube_upload_jobs \
+             WHERE asset_id = ? AND channel_id = ? LIMIT 1",
+        )?;
+        let raw = statement.raw;
+        bind_text(self.database, raw, 1, &c_string(asset_id, "asset_id")?)?;
+        bind_text(self.database, raw, 2, &c_string(channel_id, "channel_id")?)?;
+        match unsafe { sqlite3_step(raw) } {
+            SQLITE_ROW => {
+                let job = parse_upload_job(&column_text(raw, 0)?).map_err(|e| e.to_string())?;
+                Ok(Some(job.view))
+            }
+            SQLITE_DONE => Ok(None),
+            _ => Err(sqlite_error(self.database)),
+        }
+    }
+
+    pub fn get_latest_youtube_upload_excluding_channel(
+        &self,
+        asset_id: &str,
+        excluded_channel_id: &str,
+    ) -> Result<Option<YouTubeUploadJobView>, String> {
+        let statement = self.prepare(
+            "SELECT document FROM youtube_upload_jobs \
+             WHERE asset_id = ? AND channel_id <> ? \
+             ORDER BY rowid DESC LIMIT 1",
+        )?;
+        let raw = statement.raw;
+        bind_text(self.database, raw, 1, &c_string(asset_id, "asset_id")?)?;
+        bind_text(
+            self.database,
+            raw,
+            2,
+            &c_string(excluded_channel_id, "channel_id")?,
+        )?;
+        match unsafe { sqlite3_step(raw) } {
+            SQLITE_ROW => {
+                let job = parse_upload_job(&column_text(raw, 0)?).map_err(|e| e.to_string())?;
                 Ok(Some(job.view))
             }
             SQLITE_DONE => Ok(None),
@@ -220,8 +301,7 @@ impl StationStore {
         loop {
             match unsafe { sqlite3_step(raw) } {
                 SQLITE_ROW => {
-                    let job: UploadJob =
-                        serde_json::from_str(&column_text(raw, 0)?).map_err(|e| e.to_string())?;
+                    let job = parse_upload_job(&column_text(raw, 0)?).map_err(|e| e.to_string())?;
                     out.push(job.view);
                 }
                 SQLITE_DONE => break,
@@ -241,7 +321,7 @@ impl StationStore {
         bind_i64(self.database, raw, 1, now_ms)?;
         match unsafe { sqlite3_step(raw) } {
             SQLITE_ROW => Ok(Some(
-                serde_json::from_str(&column_text(raw, 0)?).map_err(|e| e.to_string())?,
+                parse_upload_job(&column_text(raw, 0)?).map_err(|e| e.to_string())?,
             )),
             SQLITE_DONE => Ok(None),
             _ => Err(sqlite_error(self.database)),
@@ -332,6 +412,7 @@ impl StationStore {
                 return Err("connection_changed".to_string());
             }
             let channel_id = connection.channel_id;
+            let channel_title = connection.channel_title;
 
             let job = UploadJob {
                 view: YouTubeUploadJobView {
@@ -342,15 +423,21 @@ impl StationStore {
                     visibility: prefs.visibility.clone(),
                     watch_url: None,
                     failure: None,
+                    channel_id: channel_id.clone(),
+                    channel_title: Some(channel_title.clone()),
                 },
                 prefs: prefs.clone(),
                 channel_id: channel_id.clone(),
+                channel_title: Some(channel_title),
                 media_hash: None,
                 session: None,
                 final_started: false,
                 video_id: None,
                 next_attempt_ms: now,
                 failures: 0,
+                processing_started_at_ms: None,
+                processing_deadline_ms: None,
+                processing_attempts: 0,
             };
 
             let document =
@@ -392,12 +479,64 @@ impl StationStore {
             )?;
             bind_text(self.database, raw, 2, &c_string(&channel_id, "channel_id")?)?;
             if unsafe { sqlite3_step(raw) } == SQLITE_ROW {
-                let stored: UploadJob = serde_json::from_str(&column_text(raw, 0)?)
+                let stored = parse_upload_job(&column_text(raw, 0)?)
                     .map_err(|_| "invalid stored upload".to_string())?;
                 Ok(stored.view)
             } else {
                 Err("upload_not_stored".to_string())
             }
+        })();
+        self.finish_value_transaction(outcome)
+    }
+
+    /// Explicit operator recovery for a review-state processing job.
+    ///
+    /// This queues only bounded read-only provider status checks on the
+    /// existing job. It never creates an upload session or sends bytes and
+    /// never changes the recorded video, destination, visibility, asset, or
+    /// final-intent fields. Repeated calls while already processing or ready
+    /// are idempotent and do not extend the current processing budget.
+    pub fn recheck_youtube_upload(&self, job_id: &str) -> Result<YouTubeUploadJobView, String> {
+        self.execute("BEGIN IMMEDIATE")?;
+        let outcome = (|| {
+            let connection = self
+                .get_youtube_upload_connection()?
+                .ok_or_else(|| "youtube_not_connected".to_string())?;
+            let mut job = {
+                let statement =
+                    self.prepare("SELECT document FROM youtube_upload_jobs WHERE job_id = ?")?;
+                let raw = statement.raw;
+                bind_text(self.database, raw, 1, &c_string(job_id, "job_id")?)?;
+                match unsafe { sqlite3_step(raw) } {
+                    SQLITE_ROW => {
+                        parse_upload_job(&column_text(raw, 0)?).map_err(|e| e.to_string())?
+                    }
+                    SQLITE_DONE => return Err("upload_not_found".to_string()),
+                    _ => return Err(sqlite_error(self.database)),
+                }
+            };
+            if job.channel_id != connection.channel_id {
+                return Err("connection_changed".to_string());
+            }
+            // An already queued or completed check is idempotent. Do not
+            // restart its persisted processing budget or touch any field.
+            if matches!(job.view.state.as_str(), "processing" | "ready") {
+                return Ok(job.view);
+            }
+            if job.view.state != "needs_review"
+                || !job.video_id.as_deref().is_some_and(worker::valid_video_id)
+            {
+                return Err("processing_recheck_unavailable".to_string());
+            }
+            let now = unix_time_millis()?;
+            job.view.state = "processing".to_string();
+            job.view.failure = None;
+            job.next_attempt_ms = now;
+            job.processing_started_at_ms = Some(now);
+            job.processing_deadline_ms = Some(now.saturating_add(worker::PROCESSING_DEADLINE_MS));
+            job.processing_attempts = 0;
+            self.checkpoint_youtube_upload(&job)?;
+            Ok(job.view)
         })();
         self.finish_value_transaction(outcome)
     }
@@ -429,6 +568,9 @@ pub fn authorize_youtube_upload_connection(
         },
     ))
 }
+
+#[cfg(test)]
+mod upload_tests;
 
 #[cfg(all(test, windows))]
 #[test]

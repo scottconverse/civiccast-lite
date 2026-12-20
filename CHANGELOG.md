@@ -1,5 +1,28 @@
 # CivicCast Lite changelog
 
+Only entries under a versioned release heading describe published releases. `main` work stays under an unreleased candidate heading until the release is built, verified, signed where required, and published.
+
+## [v0.1.0.17 — unreleased candidate](https://github.com/scottconverse/civiccast-lite/compare/v0.1.0.16...e05c804)
+
+**Status:** Unpublished v0.1.0.17 candidate. The December 19, 2026 audit used `e05c804` as its baseline.
+
+### Added
+
+- Resumable YouTube uploads for finished meetings from ready managed media, including a channel-bound OAuth connection flow and upload enqueue/status views. These routes and console workflows are present on `main` and absent from the published v0.1.0.16 package.
+
+### Changed
+
+- Installer, hosted-build workflow, and related sandbox and proof scripts identify package version `0.1.0.17` (runtime and updater version `0.1.17`). This changes the unpublished candidate only; the published release remains v0.1.0.16.
+
+### Fixed
+
+- Keep the full operator sidebar accessible and clarify sign-in, sign-out, policy loading, and Health alert retries.
+- Separate unavailable and empty viewer catalogs, allow immediate retry, and restore the selected channel on browser Back and Forward.
+- Refresh schedule timing before takes, skip repeated initialization on verified steady-state database opens, and let finished-meeting uploads progress during other publishing work.
+- Bound YouTube processing attempts, preserve the original destination for previous jobs, and require fresh confirmation after a definite connection rejection.
+- Run relevant pull-request checks for operator-console and binary-only changes.
+- Changes merged at `94abe74` address Windows Rust kernel CI startup and the five reported Windows workspace test failures. They are part of the unpublished candidate and are not included in v0.1.0.16.
+
 ## [v0.1.0.16](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
 
 - The playout engine lets retired GStreamer recording inputs shut down before releasing them, reducing interruptions at scheduled transitions.
@@ -42,7 +65,9 @@ All notable changes to TownLight Station will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## Inherited unreleased changes at separation
+
+> Historical Townlight Station notes inherited at separation. They are retained as recorded and are not CivicCast Lite release notes for v0.1.0.16 or the unpublished v0.1.0.17 candidate.
 
 ### Changed
 

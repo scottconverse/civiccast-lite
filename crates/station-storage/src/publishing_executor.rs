@@ -20,8 +20,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod youtube_live_runtime;
@@ -912,42 +913,354 @@ where
 
 pub(crate) mod youtube_upload_runtime;
 
+const PUBLISH_CONTROLLER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const PUBLISH_CONTROLLER_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const PUBLISH_CONTROLLER_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct PublishLaneTiming {
+    poll_interval: Duration,
+    max_backoff: Duration,
+}
+
+impl Default for PublishLaneTiming {
+    fn default() -> Self {
+        Self {
+            poll_interval: PUBLISH_CONTROLLER_POLL_INTERVAL,
+            max_backoff: PUBLISH_CONTROLLER_MAX_BACKOFF,
+        }
+    }
+}
+
+struct PublishLaneSchedule {
+    next_run: Instant,
+    backoff: Duration,
+    healthy: bool,
+}
+
+impl PublishLaneSchedule {
+    fn due_now(timing: PublishLaneTiming) -> Self {
+        Self {
+            next_run: Instant::now(),
+            backoff: timing.poll_interval,
+            healthy: true,
+        }
+    }
+
+    fn record_success(&mut self, timing: PublishLaneTiming) {
+        self.healthy = true;
+        self.backoff = timing.poll_interval;
+        self.next_run = Instant::now() + timing.poll_interval;
+    }
+
+    fn record_failure(&mut self, timing: PublishLaneTiming) {
+        self.healthy = false;
+        self.backoff = self.backoff.saturating_mul(2).min(timing.max_backoff);
+        self.next_run = Instant::now() + self.backoff;
+    }
+}
+
+enum PublishLaneCompletion {
+    Delivery(Result<bool, String>),
+    Upload(Result<bool, String>),
+}
+
+fn spawn_publish_lane_worker<F>(
+    name: &'static str,
+    mut lane: F,
+    requests: mpsc::Receiver<()>,
+    completions: mpsc::Sender<PublishLaneCompletion>,
+    wrap: fn(Result<bool, String>) -> PublishLaneCompletion,
+) -> Result<std::thread::JoinHandle<()>, String>
+where
+    F: FnMut() -> Result<bool, String> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while requests.recv().is_ok() {
+                if completions.send(wrap(lane())).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("could not start {name}: {error}"))
+}
+
+fn wait_for_publish_lane_wakeup(stop: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(PUBLISH_CONTROLLER_WAIT_SLICE));
+    }
+}
+
+fn set_publish_controller_health(
+    last: &mut Option<bool>,
+    healthy: bool,
+    failed_iteration: bool,
+    persist: &mut impl FnMut(bool) -> Result<(), String>,
+) {
+    if *last != Some(healthy) || failed_iteration {
+        *last = persist(healthy).ok().map(|()| healthy);
+    }
+}
+
+/// Supervises two independent bounded lanes under one install-authority fence.
+///
+/// The controller thread owns the exclusive OS fence and never releases it
+/// while either lane is in flight. The finished-upload lane therefore ticks
+/// under the same install-exclusion scope as a long provider delivery without
+/// a second lock acquisition or a second mutable credential owner.
+fn run_publish_execution_lanes_with<G, S, D, U, A>(
+    stop: Arc<AtomicBool>,
+    timing: PublishLaneTiming,
+    mut acquire_install_scope: G,
+    delivery_lane: D,
+    upload_lane: U,
+    mut on_controller_health: A,
+) -> Result<(), String>
+where
+    G: FnMut() -> Result<S, String>,
+    D: FnMut() -> Result<bool, String> + Send + 'static,
+    U: FnMut() -> Result<bool, String> + Send + 'static,
+    A: FnMut(bool) -> Result<(), String>,
+{
+    let (delivery_requests, delivery_request_rx) = mpsc::sync_channel(1);
+    let (upload_requests, upload_request_rx) = mpsc::sync_channel(1);
+    let (completion_tx, completion_rx) = mpsc::channel();
+
+    let delivery_handle = spawn_publish_lane_worker(
+        "station-publish-delivery-lane",
+        delivery_lane,
+        delivery_request_rx,
+        completion_tx.clone(),
+        PublishLaneCompletion::Delivery,
+    )?;
+    let upload_handle = match spawn_publish_lane_worker(
+        "station-publish-upload-lane",
+        upload_lane,
+        upload_request_rx,
+        completion_tx,
+        PublishLaneCompletion::Upload,
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            drop(delivery_requests);
+            drop(completion_rx);
+            let _ = delivery_handle.join();
+            return Err(error);
+        }
+    };
+
+    let mut delivery = PublishLaneSchedule::due_now(timing);
+    let mut upload = PublishLaneSchedule::due_now(timing);
+    let mut delivery_inflight = false;
+    let mut upload_inflight = false;
+    let mut install_scope: Option<S> = None;
+    let mut controller_health = None;
+    let mut lane_error: Option<String> = None;
+
+    loop {
+        let stopping = stop.load(Ordering::Acquire);
+        if (stopping || lane_error.is_some()) && !delivery_inflight && !upload_inflight {
+            break;
+        }
+
+        if !stopping && lane_error.is_none() && install_scope.is_none() {
+            let now = Instant::now();
+            let delivery_due = !delivery_inflight && now >= delivery.next_run;
+            let upload_due = !upload_inflight && now >= upload.next_run;
+            if delivery_due || upload_due {
+                match acquire_install_scope() {
+                    Ok(scope) => install_scope = Some(scope),
+                    Err(_) => {
+                        delivery.record_failure(timing);
+                        upload.record_failure(timing);
+                        set_publish_controller_health(
+                            &mut controller_health,
+                            false,
+                            true,
+                            &mut on_controller_health,
+                        );
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if install_scope.is_some() && !stopping && lane_error.is_none() {
+            if !delivery_inflight && now >= delivery.next_run {
+                match delivery_requests.try_send(()) {
+                    Ok(()) => delivery_inflight = true,
+                    Err(mpsc::TrySendError::Full(())) => {}
+                    Err(mpsc::TrySendError::Disconnected(())) => {
+                        lane_error = Some("publishing delivery lane stopped unexpectedly".into());
+                    }
+                }
+            }
+            if !upload_inflight && now >= upload.next_run {
+                match upload_requests.try_send(()) {
+                    Ok(()) => upload_inflight = true,
+                    Err(mpsc::TrySendError::Full(())) => {}
+                    Err(mpsc::TrySendError::Disconnected(())) => {
+                        lane_error = Some("finished-upload lane stopped unexpectedly".into());
+                    }
+                }
+            }
+        }
+
+        if !delivery_inflight && !upload_inflight {
+            if stop.load(Ordering::Acquire) || lane_error.is_some() {
+                break;
+            }
+            // No lane is using the fence, so release it between bounded lanes.
+            install_scope = None;
+            let next_run = std::cmp::min(delivery.next_run, upload.next_run);
+            let wait = next_run.saturating_duration_since(Instant::now());
+            wait_for_publish_lane_wakeup(&stop, wait);
+            continue;
+        }
+
+        if delivery_inflight && delivery_handle.is_finished() {
+            delivery_inflight = false;
+            lane_error
+                .get_or_insert_with(|| "publishing delivery lane stopped unexpectedly".into());
+        }
+        if upload_inflight && upload_handle.is_finished() {
+            upload_inflight = false;
+            lane_error.get_or_insert_with(|| "finished-upload lane stopped unexpectedly".into());
+        }
+        if !delivery_inflight && !upload_inflight {
+            continue;
+        }
+
+        let next_idle_due = [
+            (!delivery_inflight && !stopping && lane_error.is_none()).then_some(delivery.next_run),
+            (!upload_inflight && !stopping && lane_error.is_none()).then_some(upload.next_run),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let wait = next_idle_due.map_or(PUBLISH_CONTROLLER_POLL_INTERVAL, |due| {
+            due.saturating_duration_since(Instant::now())
+                .min(PUBLISH_CONTROLLER_POLL_INTERVAL)
+        });
+        match completion_rx.recv_timeout(wait) {
+            Ok(PublishLaneCompletion::Delivery(result)) => {
+                delivery_inflight = false;
+                let failed_iteration = result.is_err();
+                match result {
+                    Ok(_) => delivery.record_success(timing),
+                    Err(_) => delivery.record_failure(timing),
+                }
+                let healthy = delivery.healthy && upload.healthy;
+                set_publish_controller_health(
+                    &mut controller_health,
+                    healthy,
+                    failed_iteration,
+                    &mut on_controller_health,
+                );
+            }
+            Ok(PublishLaneCompletion::Upload(result)) => {
+                upload_inflight = false;
+                let failed_iteration = result.is_err();
+                match result {
+                    Ok(_) => upload.record_success(timing),
+                    Err(_) => upload.record_failure(timing),
+                }
+                let healthy = delivery.healthy && upload.healthy;
+                set_publish_controller_health(
+                    &mut controller_health,
+                    healthy,
+                    failed_iteration,
+                    &mut on_controller_health,
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                delivery_inflight = false;
+                upload_inflight = false;
+                lane_error
+                    .get_or_insert_with(|| "publishing lane workers exited unexpectedly".into());
+            }
+        }
+    }
+
+    drop(install_scope);
+    drop(delivery_requests);
+    drop(upload_requests);
+    let delivery_join = delivery_handle
+        .join()
+        .map_err(|_| "publishing delivery lane panicked".to_string());
+    let upload_join = upload_handle
+        .join()
+        .map_err(|_| "finished-upload lane panicked".to_string());
+    if let Some(error) = lane_error {
+        return Err(error);
+    }
+    delivery_join?;
+    upload_join?;
+    Ok(())
+}
+
 pub fn run_publish_execution_queue_controller(
     database: &Path,
     application_root: &Path,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let mut backoff = Duration::from_millis(250);
-    let mut youtube_upload = crate::youtube_upload::worker::YoutubeUploadWorker::default();
-    while !stop.load(Ordering::Acquire) {
-        match run_publish_execution_queue_iteration(database, application_root, &mut youtube_upload) {
-            Ok(_) => {
-                resolve_publish_controller_alert(database);
-                backoff = Duration::from_millis(250);
-            }
-            Err(_) => {
-                observe_publish_controller_alert(database);
-                backoff = (backoff * 2).min(Duration::from_secs(5));
-            }
+    let fence_data_root = database
+        .parent()
+        .ok_or_else(|| "publishing data root is unavailable".to_string())?
+        .to_path_buf();
+    let acquire_install_scope = move || {
+        let fence = station_maintenance::acquire_install_authority_fence(&fence_data_root)
+            .map_err(|_| "publishing install authority is busy".to_string())?;
+        if fence.was_abandoned() {
+            return Err("publishing install authority requires recovery".into());
         }
-        std::thread::sleep(backoff);
-    }
-    Ok(())
+        Ok(fence)
+    };
+    let delivery_database = database.to_path_buf();
+    let delivery_application_root = application_root.to_path_buf();
+    let delivery_lane = move || {
+        run_publish_execution_delivery_iteration(&delivery_database, &delivery_application_root)
+    };
+    let upload_database = database.to_path_buf();
+    let mut youtube_upload = crate::youtube_upload::worker::YoutubeUploadWorker::default();
+    let upload_lane = move || {
+        let store = StationStore::open(&upload_database)?;
+        let now = unix_time_millis()?;
+        youtube_upload.tick(&store, now)
+    };
+    let alert_database = database.to_path_buf();
+    let on_controller_health = move |healthy: bool| {
+        if healthy {
+            resolve_publish_controller_alert(&alert_database)
+        } else {
+            observe_publish_controller_alert(&alert_database)
+        }
+    };
+    run_publish_execution_lanes_with(
+        stop,
+        PublishLaneTiming::default(),
+        acquire_install_scope,
+        delivery_lane,
+        upload_lane,
+        on_controller_health,
+    )
 }
 
-fn run_publish_execution_queue_iteration(
+fn run_publish_execution_delivery_iteration(
     database: &Path,
     application_root: &Path,
-    youtube_upload: &mut crate::youtube_upload::worker::YoutubeUploadWorker,
 ) -> Result<bool, String> {
     let data_root = database
         .parent()
         .ok_or_else(|| "publishing data root is unavailable".to_string())?;
-    let fence = station_maintenance::acquire_install_authority_fence(data_root)
-        .map_err(|_| "publishing install authority is busy".to_string())?;
-    if fence.was_abandoned() {
-        return Err("publishing install authority requires recovery".into());
-    }
     let store = StationStore::open(database)?;
     let now = unix_time_millis()?;
     let adapter = SystemPublishProviderAdapter {
@@ -964,7 +1277,7 @@ fn run_publish_execution_queue_iteration(
         .ok(),
     };
     let mut clock = unix_time_millis;
-    let publishing_work = run_publish_controller_iteration_with(
+    run_publish_controller_iteration_with(
         &store,
         &adapter,
         now,
@@ -978,23 +1291,15 @@ fn run_publish_execution_queue_iteration(
             ))
         },
         &mut clock,
-    )?;
-    if publishing_work {
-        return Ok(true);
-    }
-    youtube_upload.tick(&store, now)
+    )
 }
 
 const PUBLISH_CONTROLLER_ALERT_RESOURCE: &str = "publishing-execution-controller";
 
-fn observe_publish_controller_alert(database: &Path) {
-    let Ok(now) = unix_time_millis() else {
-        return;
-    };
-    let Ok(store) = StationStore::open(database) else {
-        return;
-    };
-    let _ = store.observe_alert_and_route(&AlertEvent {
+fn observe_publish_controller_alert(database: &Path) -> Result<(), String> {
+    let now = unix_time_millis()?;
+    let store = StationStore::open(database)?;
+    store.observe_alert_and_route(&AlertEvent {
         event_id: "publishing-execution-controller-service-down".into(),
         condition: AlertConditionKind::ServiceDown,
         severity: AlertSeverity::Warning,
@@ -1009,21 +1314,19 @@ fn observe_publish_controller_alert(database: &Path) {
         occurrence_count: 1,
         acknowledged_at_unix_ms: None,
         acknowledged_by: None,
-    });
+    }).map(|_| ())
 }
 
-fn resolve_publish_controller_alert(database: &Path) {
-    let Ok(now) = unix_time_millis() else {
-        return;
-    };
-    let Ok(store) = StationStore::open(database) else {
-        return;
-    };
-    let _ = store.resolve_alert(
-        AlertConditionKind::ServiceDown,
-        PUBLISH_CONTROLLER_ALERT_RESOURCE,
-        now,
-    );
+fn resolve_publish_controller_alert(database: &Path) -> Result<(), String> {
+    let now = unix_time_millis()?;
+    let store = StationStore::open(database)?;
+    store
+        .resolve_alert(
+            AlertConditionKind::ServiceDown,
+            PUBLISH_CONTROLLER_ALERT_RESOURCE,
+            now,
+        )
+        .map(|_| ())
 }
 
 fn run_publish_controller_iteration_with<A: PublishProviderAdapter>(
@@ -2531,6 +2834,7 @@ mod tests {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     };
 
     struct FakeProvider;
@@ -2642,6 +2946,157 @@ mod tests {
                 },
             ])
         }
+    }
+
+    struct TestInstallScope {
+        held: Arc<AtomicBool>,
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TestInstallScope {
+        fn drop(&mut self) {
+            self.held.store(false, Ordering::Release);
+            self.releases.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn publish_controller_retries_failed_health_persistence() {
+        let mut persisted_health = None;
+        let mut observations = Vec::new();
+        let mut persist = |healthy| {
+            observations.push(healthy);
+            if observations.len() == 1 {
+                Err("fixture temporarily could not write the alert".into())
+            } else {
+                Ok(())
+            }
+        };
+
+        set_publish_controller_health(&mut persisted_health, false, true, &mut persist);
+        assert_eq!(persisted_health, None);
+        set_publish_controller_health(&mut persisted_health, false, false, &mut persist);
+        assert_eq!(persisted_health, Some(false));
+        set_publish_controller_health(&mut persisted_health, false, true, &mut persist);
+        set_publish_controller_health(&mut persisted_health, false, false, &mut persist);
+        set_publish_controller_health(&mut persisted_health, true, false, &mut persist);
+        set_publish_controller_health(&mut persisted_health, true, false, &mut persist);
+        assert_eq!(observations, [false, false, false, true]);
+    }
+
+    #[test]
+    fn finished_upload_lane_ticks_while_provider_delivery_is_blocked_under_one_install_scope() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let scope_held = Arc::new(AtomicBool::new(false));
+        let scope_acquisitions = Arc::new(AtomicUsize::new(0));
+        let scope_releases = Arc::new(AtomicUsize::new(0));
+        let delivery_finished = Arc::new(AtomicBool::new(false));
+        let upload_ticks = Arc::new(AtomicUsize::new(0));
+
+        let (delivery_started_tx, delivery_started_rx) = mpsc::sync_channel(1);
+        let (release_delivery_tx, release_delivery_rx) = mpsc::sync_channel(1);
+        let (upload_tick_tx, upload_tick_rx) = mpsc::channel();
+
+        let delivery_calls = Arc::new(AtomicUsize::new(0));
+        let delivery_calls_for_lane = Arc::clone(&delivery_calls);
+        let delivery_finished_for_lane = Arc::clone(&delivery_finished);
+        let delivery_lane = move || {
+            if delivery_calls_for_lane.fetch_add(1, Ordering::AcqRel) == 0 {
+                let _ = delivery_started_tx.send(());
+                let _ = release_delivery_rx.recv();
+                delivery_finished_for_lane.store(true, Ordering::Release);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+
+        let upload_ticks_for_lane = Arc::clone(&upload_ticks);
+        let upload_lane = move || {
+            let tick = upload_ticks_for_lane.fetch_add(1, Ordering::AcqRel) + 1;
+            if tick <= 2 {
+                let _ = upload_tick_tx.send(tick);
+            }
+            Ok(true)
+        };
+
+        let held_for_acquire = Arc::clone(&scope_held);
+        let acquisitions_for_acquire = Arc::clone(&scope_acquisitions);
+        let releases_for_acquire = Arc::clone(&scope_releases);
+        let acquire_install_scope = move || {
+            acquisitions_for_acquire.fetch_add(1, Ordering::AcqRel);
+            held_for_acquire.store(true, Ordering::Release);
+            Ok(TestInstallScope {
+                held: Arc::clone(&held_for_acquire),
+                releases: Arc::clone(&releases_for_acquire),
+            })
+        };
+
+        let timing = PublishLaneTiming {
+            poll_interval: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(10),
+        };
+        let controller_stop = Arc::clone(&stop);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let controller = std::thread::spawn(move || {
+            let result = run_publish_execution_lanes_with(
+                controller_stop,
+                timing,
+                acquire_install_scope,
+                delivery_lane,
+                upload_lane,
+                |_| Ok(()),
+            );
+            let _ = result_tx.send(result);
+        });
+
+        delivery_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("provider delivery lane did not start");
+        for expected in 1..=2 {
+            assert_eq!(
+                upload_tick_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("finished-upload lane did not tick while delivery was blocked"),
+                expected
+            );
+            assert!(
+                scope_held.load(Ordering::Acquire),
+                "install exclusion was released while the delivery lane was still in flight"
+            );
+            assert_eq!(
+                scope_acquisitions.load(Ordering::Acquire),
+                1,
+                "both lanes must share one supervised install exclusion scope"
+            );
+            assert_eq!(
+                scope_releases.load(Ordering::Acquire),
+                0,
+                "the shared install exclusion scope must remain held until both lanes quiesce"
+            );
+            assert!(
+                !delivery_finished.load(Ordering::Acquire),
+                "the provider delivery lane must still be blocked"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        release_delivery_tx
+            .send(())
+            .expect("provider delivery lane stopped before release");
+        assert_eq!(
+            result_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("publishing controller did not stop after release"),
+            Ok(())
+        );
+        controller
+            .join()
+            .expect("publishing controller thread panicked");
+        assert!(delivery_finished.load(Ordering::Acquire));
+        assert!(upload_ticks.load(Ordering::Acquire) >= 2);
+        assert!(!scope_held.load(Ordering::Acquire));
+        assert!(scope_releases.load(Ordering::Acquire) >= 1);
     }
 
     #[test]
