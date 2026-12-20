@@ -11,7 +11,11 @@ use station_schedule::AssetReadiness;
 
 const CLIENT_TTL_MS: i64 = 45 * 60 * 1000;
 const PROCESSING_POLL_MS: i64 = 15_000;
-const MAX_SESSION_RESETS: u32 = 3;
+// Persist both a wall-clock deadline and an active-poll budget so a restart
+// cannot reset a processing job back to an unbounded polling loop.
+pub(super) const PROCESSING_DEADLINE_MS: i64 = 2 * 60 * 60 * 1000;
+pub(super) const MAX_PROCESSING_ATTEMPTS: u32 = 240;
+pub(super) const MAX_SESSION_RESETS: u32 = 3;
 const MAX_TRANSIENT_FAILURES: u32 = 20;
 const BACKOFF_CAP_MS: i64 = 60_000;
 const RECONNECT_DELAY_MS: i64 = 60_000;
@@ -39,6 +43,127 @@ impl ActiveUpload {
             client_digest: None,
             client_created_ms: 0,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProbeResumeOutcome {
+    Complete(String),
+    Continue(u64),
+    Reconnect,
+    ResetSession,
+    NeedsReview(&'static str),
+    Failed(&'static str),
+    Transient,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProcessingOutcome {
+    Ready,
+    Rejected,
+    Reconnect,
+    Reschedule,
+    NeedsReview(&'static str),
+}
+
+pub(super) fn initialize_processing_budget(job: &mut UploadJob, now_ms: i64) -> bool {
+    let mut changed = false;
+    if job.processing_started_at_ms.is_none() {
+        job.processing_started_at_ms = Some(now_ms);
+        changed = true;
+    }
+    if job.processing_deadline_ms.is_none() {
+        let started = job.processing_started_at_ms.unwrap_or(now_ms);
+        job.processing_deadline_ms = Some(started.saturating_add(PROCESSING_DEADLINE_MS));
+        changed = true;
+    }
+    changed
+}
+
+pub(super) fn processing_budget_exhausted(job: &UploadJob, now_ms: i64) -> Option<&'static str> {
+    if job
+        .processing_deadline_ms
+        .is_some_and(|deadline| now_ms >= deadline)
+    {
+        return Some("processing_deadline");
+    }
+    if job.processing_attempts >= MAX_PROCESSING_ATTEMPTS {
+        return Some("processing_retry_limit");
+    }
+    None
+}
+
+pub(super) fn decide_probe_resume(
+    job: &UploadJob,
+    result: Result<UploadProgress, UploadError>,
+) -> ProbeResumeOutcome {
+    match result {
+        Ok(UploadProgress::Complete { video_id }) => ProbeResumeOutcome::Complete(video_id),
+        Ok(UploadProgress::Incomplete { next_offset }) => {
+            if job.final_started {
+                ProbeResumeOutcome::NeedsReview("final_status_incomplete")
+            } else if next_offset >= job.view.total_bytes {
+                ProbeResumeOutcome::NeedsReview("probe_offset_complete_without_video")
+            } else {
+                ProbeResumeOutcome::Continue(next_offset)
+            }
+        }
+        Err(UploadError::Auth) => ProbeResumeOutcome::Reconnect,
+        Err(UploadError::Expired) => {
+            if job.final_started {
+                ProbeResumeOutcome::NeedsReview("session_expired_after_final")
+            } else if job.failures >= MAX_SESSION_RESETS {
+                ProbeResumeOutcome::Failed("session_reset_budget")
+            } else {
+                ProbeResumeOutcome::ResetSession
+            }
+        }
+        Err(UploadError::Ambiguous) => {
+            if job.final_started {
+                ProbeResumeOutcome::NeedsReview("ambiguous_after_final")
+            } else {
+                ProbeResumeOutcome::Transient
+            }
+        }
+        Err(UploadError::Retry | UploadError::InvalidResponse) => {
+            if job.final_started {
+                ProbeResumeOutcome::NeedsReview("final_status_uncertain")
+            } else {
+                ProbeResumeOutcome::Transient
+            }
+        }
+        Err(UploadError::Rejected) => {
+            if job.final_started {
+                ProbeResumeOutcome::NeedsReview("rejected_after_final")
+            } else {
+                ProbeResumeOutcome::Failed("probe_rejected")
+            }
+        }
+    }
+}
+
+pub(super) fn processing_outcome(
+    job: &UploadJob,
+    result: Result<ProcessingState, UploadError>,
+    now_ms: i64,
+) -> ProcessingOutcome {
+    match result {
+        Ok(ProcessingState::Ready) => ProcessingOutcome::Ready,
+        Ok(ProcessingState::Rejected) | Err(UploadError::Rejected) => ProcessingOutcome::Rejected,
+        Err(UploadError::Auth) => match processing_budget_exhausted(job, now_ms) {
+            Some(reason) => ProcessingOutcome::NeedsReview(reason),
+            None => ProcessingOutcome::Reconnect,
+        },
+        Ok(ProcessingState::Processing | ProcessingState::Missing)
+        | Err(
+            UploadError::Retry
+            | UploadError::Expired
+            | UploadError::Ambiguous
+            | UploadError::InvalidResponse,
+        ) => match processing_budget_exhausted(job, now_ms) {
+            Some(reason) => ProcessingOutcome::NeedsReview(reason),
+            None => ProcessingOutcome::Reschedule,
+        },
     }
 }
 
@@ -181,10 +306,13 @@ impl YoutubeUploadWorker {
 
         // 5. Resolve existing session (decrypt) and probe or initiate.
         let session_url = match job.session.as_ref() {
-            Some(enc) => Some(
-                unprotected_text(enc.as_str())
-                    .map_err(|e| format!("youtube_upload: session decrypt failed: {e}"))?,
-            ),
+            Some(enc) => match unprotected_text(enc.as_str()) {
+                Ok(value) => Some(value),
+                Err(_) if job.final_started => {
+                    return self.fail_review(store, job, "session_unreadable_after_final");
+                }
+                Err(_) => return self.fail_failed(store, job, "session_unreadable"),
+            },
             None => None,
         };
 
@@ -198,25 +326,23 @@ impl YoutubeUploadWorker {
                     .ok_or_else(|| "youtube_upload: client missing".to_string())?;
                 client.probe(su, total)
             };
-            match probe_result {
-                Ok(UploadProgress::Incomplete { next_offset }) => {
-                    offset = next_offset.min(total);
-                    job.view.uploaded_bytes = offset;
-                    job.view.failure = None;
-                }
-                Ok(UploadProgress::Complete { video_id }) => {
+            match decide_probe_resume(job, probe_result) {
+                ProbeResumeOutcome::Complete(video_id) => {
                     if let Some(active) = self.active.as_mut() {
                         active.file = None;
                     }
                     return complete_upload(store, job, video_id, now_ms);
                 }
-                Err(UploadError::Expired) => {
-                    if job.final_started {
-                        return self.fail_review(store, job, "session_expired_after_final");
-                    }
-                    if job.failures >= MAX_SESSION_RESETS {
-                        return self.fail_failed(store, job, "session_reset_budget");
-                    }
+                ProbeResumeOutcome::Continue(next_offset) => {
+                    offset = next_offset.min(total);
+                    job.view.uploaded_bytes = offset;
+                    job.view.failure = None;
+                }
+                ProbeResumeOutcome::Reconnect => {
+                    self.drop_client();
+                    return self.reconnect_required(store, job, now_ms);
+                }
+                ProbeResumeOutcome::ResetSession => {
                     job.session = None;
                     job.view.state = "pending".to_string();
                     job.view.uploaded_bytes = 0;
@@ -225,26 +351,14 @@ impl YoutubeUploadWorker {
                     store.checkpoint_youtube_upload(job)?;
                     return Ok(());
                 }
-                Err(UploadError::Ambiguous) => {
+                ProbeResumeOutcome::NeedsReview(code) => {
                     self.drop_client();
-                    if job.final_started {
-                        return self.fail_review(store, job, "ambiguous_after_final");
-                    }
-                    return self.transient(store, job, now_ms);
+                    return self.fail_review(store, job, code);
                 }
-                Err(UploadError::Auth) => {
-                    self.drop_client();
-                    return self.reconnect_required(store, job, now_ms);
-                }
-                Err(UploadError::Retry) | Err(UploadError::InvalidResponse) => {
+                ProbeResumeOutcome::Failed(code) => return self.fail_failed(store, job, code),
+                ProbeResumeOutcome::Transient => {
                     self.drop_client();
                     return self.transient(store, job, now_ms);
-                }
-                Err(UploadError::Rejected) => {
-                    if job.final_started {
-                        return self.fail_review(store, job, "rejected_after_final");
-                    }
-                    return self.fail_failed(store, job, "probe_rejected");
                 }
             }
         } else {
@@ -289,9 +403,14 @@ impl YoutubeUploadWorker {
             offset = 0;
         }
 
-        // 6. Send one bounded chunk from confirmed offset.
+        // 6. Send one bounded chunk from confirmed offset. Never resubmit after
+        // durable final-start intent; only a complete provider response may
+        // advance that job.
+        if job.final_started {
+            return self.fail_review(store, job, "final_started_without_reconciliation");
+        }
         if offset >= total {
-            return self.fail_failed(store, job, "offset_past_total");
+            return self.fail_review(store, job, "offset_complete_without_video");
         }
         let remaining = total - offset;
         let chunk_len = std::cmp::min(remaining, UPLOAD_CHUNK_BYTES as u64) as usize;
@@ -331,8 +450,13 @@ impl YoutubeUploadWorker {
         }
 
         let session_now = match job.session.as_ref() {
-            Some(enc) => unprotected_text(enc.as_str())
-                .map_err(|e| format!("youtube_upload: session decrypt failed: {e}"))?,
+            Some(enc) => match unprotected_text(enc.as_str()) {
+                Ok(value) => value,
+                Err(_) if job.final_started => {
+                    return self.fail_review(store, job, "session_unreadable_at_send");
+                }
+                Err(_) => return self.fail_failed(store, job, "session_unreadable_at_send"),
+            },
             None => return self.fail_failed(store, job, "session_missing_at_send"),
         };
 
@@ -348,6 +472,9 @@ impl YoutubeUploadWorker {
 
         match send_result {
             Ok(UploadProgress::Incomplete { next_offset }) => {
+                if job.final_started {
+                    return self.fail_review(store, job, "final_upload_incomplete");
+                }
                 if next_offset <= offset {
                     return self.transient(store, job, now_ms);
                 }
@@ -395,7 +522,11 @@ impl YoutubeUploadWorker {
             | Err(UploadError::Retry)
             | Err(UploadError::InvalidResponse) => {
                 self.drop_client();
-                self.transient(store, job, now_ms)
+                if job.final_started {
+                    self.fail_review(store, job, "final_upload_uncertain")
+                } else {
+                    self.transient(store, job, now_ms)
+                }
             }
         }
     }
@@ -410,6 +541,17 @@ impl YoutubeUploadWorker {
             Some(v) => v.clone(),
             None => return self.fail_review(store, job, "processing_without_video_id"),
         };
+
+        if initialize_processing_budget(job, now_ms) {
+            store.checkpoint_youtube_upload(job)?;
+        }
+        if let Some(reason) = processing_budget_exhausted(job, now_ms) {
+            return self.fail_review(store, job, reason);
+        }
+        // Persist each status attempt before making the provider call so a
+        // crash or restart cannot reset the retry count.
+        job.processing_attempts = job.processing_attempts.saturating_add(1);
+        store.checkpoint_youtube_upload(job)?;
 
         let cred = match store.read_upload_credential(&job.channel_id) {
             Ok(Some(c)) => c,
@@ -470,14 +612,8 @@ impl YoutubeUploadWorker {
             client.processing(&video_id, &job.channel_id, &job.prefs.visibility)
         };
 
-        match processing_result {
-            Ok(ProcessingState::Processing) => {
-                job.view.failure = None;
-                job.next_attempt_ms = now_ms + PROCESSING_POLL_MS;
-                store.checkpoint_youtube_upload(job)?;
-                Ok(())
-            }
-            Ok(ProcessingState::Ready) => {
+        match processing_outcome(job, processing_result, now_ms) {
+            ProcessingOutcome::Ready => {
                 if !valid_video_id(&video_id) {
                     return self.fail_review(store, job, "invalid_video_id_on_ready");
                 }
@@ -490,15 +626,20 @@ impl YoutubeUploadWorker {
                 store.checkpoint_youtube_upload(job)?;
                 Ok(())
             }
-            Ok(ProcessingState::Rejected) => self.fail_failed(store, job, "processing_rejected"),
-            Err(UploadError::Rejected) => self.fail_failed(store, job, "processing_rejected"),
-            Err(UploadError::Auth) => {
+            ProcessingOutcome::Rejected => self.fail_failed(store, job, "processing_rejected"),
+            ProcessingOutcome::Reconnect => {
                 self.drop_client();
                 self.reconnect_required(store, job, now_ms)
             }
-            Err(_) => {
+            ProcessingOutcome::Reschedule => {
+                job.view.failure = None;
+                job.next_attempt_ms = now_ms.saturating_add(PROCESSING_POLL_MS);
+                store.checkpoint_youtube_upload(job)?;
+                Ok(())
+            }
+            ProcessingOutcome::NeedsReview(reason) => {
                 self.drop_client();
-                self.transient_processing(store, job, now_ms)
+                self.fail_review(store, job, reason)
             }
         }
     }
@@ -568,20 +709,9 @@ impl YoutubeUploadWorker {
         store.checkpoint_youtube_upload(job)?;
         Ok(())
     }
-
-    fn transient_processing(
-        &mut self,
-        store: &StationStore,
-        job: &mut UploadJob,
-        now_ms: i64,
-    ) -> Result<(), String> {
-        job.next_attempt_ms = now_ms + PROCESSING_POLL_MS;
-        store.checkpoint_youtube_upload(job)?;
-        Ok(())
-    }
 }
 
-fn complete_upload(
+pub(super) fn complete_upload(
     store: &StationStore,
     job: &mut UploadJob,
     video_id: String,
@@ -593,13 +723,18 @@ fn complete_upload(
         job.next_attempt_ms = 0;
         return store.checkpoint_youtube_upload(job).map(|_| ());
     }
+    let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
     job.video_id = Some(video_id);
     job.session = None;
     job.final_started = false;
+    job.processing_started_at_ms = Some(now_ms);
+    job.processing_deadline_ms = Some(now_ms.saturating_add(PROCESSING_DEADLINE_MS));
+    job.processing_attempts = 0;
     job.view.state = "processing".to_string();
     job.view.uploaded_bytes = job.view.total_bytes;
+    job.view.watch_url = Some(watch_url);
     job.view.failure = None;
-    job.next_attempt_ms = now_ms + PROCESSING_POLL_MS;
+    job.next_attempt_ms = now_ms.saturating_add(PROCESSING_POLL_MS);
     store.checkpoint_youtube_upload(job)?;
     Ok(())
 }
@@ -610,7 +745,7 @@ fn backoff_ms(failures: u32) -> i64 {
     base.min(BACKOFF_CAP_MS)
 }
 
-fn valid_video_id(v: &str) -> bool {
+pub(super) fn valid_video_id(v: &str) -> bool {
     v.len() == 11
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

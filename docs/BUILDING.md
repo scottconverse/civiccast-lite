@@ -1,22 +1,37 @@
 # Build and package CivicCast Lite from a fresh checkout
 
-Clone `https://github.com/scottconverse/civiccast-lite.git` on a build host for the target platform. For this public v0.1.0.16 source, check out tag `v0.1.0.16` at commit `f4d94ea61f9ccf6670fe2f900b02b6303f862298`. Record the source commit, toolchain versions and SHA-256 of each package. The names TownLight Station and CivicCast Lab still appear in the packaging and service identifiers.
+Clone `https://github.com/scottconverse/civiccast-lite.git` on a build host for the target platform. Record the source commit, toolchain versions and SHA-256 of each package. The names TownLight Station and CivicCast Lab still appear in the packaging and service identifiers.
+
+## Choose a source revision
+
+| Goal | Source revision | Package version | Runtime and updater version |
+| --- | --- | --- | --- |
+| Reproduce the published prerelease | Tag `v0.1.0.16` at `f4d94ea61f9ccf6670fe2f900b02b6303f862298` | `0.1.0.16` | `0.1.16` |
+| Evaluate the audited candidate (audit date 2026-12-19) | `main` at `e05c804c6704fdd8b292a39523db71dbd66a5004`, or the intended candidate commit | `0.1.0.17` | `0.1.17` |
+
+The `v0.1.0.16` tag is the published release. The `main` candidate is **unpublished**: building it produces an unsigned candidate until release signing and publication are completed, and it is not a v0.1.0.16 update. Keep published and candidate artifacts and verification records separate.
+
+The commands below reproduce `v0.1.0.16` from its tag. When evaluating the audited `0.1.0.17` candidate, check out the intended candidate commit before building and keep results bound to that exact commit. If `main` has advanced, select the revision explicitly.
 
 Git tracks the application, portal, operator console, lockfiles and packaging scripts. Build inputs also come from the tool and library publishers listed below. Station databases, test footage, saved credentials and private update keys are unnecessary for a build.
 
 ## GitHub-hosted installer candidates
 
-Dispatch the Build installers workflow with `--ref v0.1.0.16` and `-f version=0.1.0.16`, or select a branch at the same commit. The Windows, macOS and Ubuntu jobs check out that revision. The Windows job checks that the dispatch version matches `installer/TownLightStation.iss`. [Run Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) · [Tagged workflow source](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/.github/workflows/build-installers.yml)
+For the published v0.1.0.16 revision, dispatch the Build installers workflow with `--ref v0.1.0.16` and `-f version=0.1.0.16`, or select the tag or a branch at the same commit. The Windows, macOS and Ubuntu jobs check out that revision. The Windows job checks that the dispatch version matches `installer/TownLightStation.iss`. [Run Build installers](https://github.com/scottconverse/civiccast-lite/actions/workflows/build-installers.yml) · [Tagged workflow source](https://github.com/scottconverse/civiccast-lite/blob/v0.1.0.16/.github/workflows/build-installers.yml)
+
+For the audited `0.1.0.17` candidate, select a workflow ref that resolves to `e05c804c6704fdd8b292a39523db71dbd66a5004` (or the intended candidate commit) and dispatch `-f version=0.1.0.17`. On that revision, the workflow input default is `0.1.0.17`, the Windows job checks it against `installer/TownLightStation.iss` (`0.1.0.17`), and runtime/updater receipts use `0.1.17`. Do not use that candidate default against a `v0.1.0.16` checkout.
 
 Each package carries `BUILD-PROVENANCE.txt` with the source commit, ref, platform, timestamp and workflow run. Hosted macOS and Ubuntu package names include the first nine characters of the commit. The release uses shorter download names.
 
 Download the three artifacts from the workflow run. Verify the Windows setup SHA-256 against `candidate-manifest.json` and the macOS and Ubuntu packages against their `SHA256SUMS.txt` files. The run page identifies the source commit. These are build candidates. The Windows setup is unsigned, and the release signing procedure remains separate.
 
-For a `0.1.0.16` candidate the Windows setup package reports `0.1.0.16`. Its runtime and updater receipts use the matching semantic version `0.1.16` and record the same source commit.
+For a `0.1.0.16` candidate the Windows setup package reports `0.1.0.16`. Its runtime and updater receipts use the matching semantic version `0.1.16` and record the same source commit. For the audited `0.1.0.17` candidate the setup reports `0.1.0.17` and the runtime/updater receipts use `0.1.17`. The installer definition and workflow version check are tied to the checked-out commit.
 
 Select `use_signed_gstreamer` to embed the exact re-signed Windows GStreamer installer shipped as a [v0.1.0.13 build input](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.13). The Windows SDK installation uses the pinned upstream installer. The workflow verifies the SHA-256 and Authenticode provenance of the redistributable before embedding it.
 
 ## Windows x64
+
+These steps build the checked-out revision. Use the `v0.1.0.16` tag for the published package, or the intended candidate commit for an unpublished `0.1.0.17` build.
 
 1. Install Rust using [rustup](https://rustup.rs/) and select `rustup toolchain install 1.97.1-x86_64-pc-windows-msvc`. Install [Node.js 22](https://nodejs.org/dist/latest-v22.x/), including npm. The reference host used Node.js 22.23.5. The Windows build rebuilds the console using its npm lockfile.
 2. Install [Visual Studio 2022 Build Tools 17.14](https://learn.microsoft.com/en-us/visualstudio/releases/2022/release-history) at the standard Build Tools path. The reference host used 17.14.41 (17.14.37710.0). Choose x64/x86 MSVC v143 14.44 and the Windows SDK 10.0.26100 components (`Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64`, `Microsoft.VisualStudio.Component.Windows11SDK.26100`). The packager checks the exact MSVC tool directory `14.44.35207` and compiler file version `14.44.35229.0`.
@@ -65,6 +80,8 @@ SignedUninstallerDir=C:/path/to/empty/uninstaller-staging
 5. Send the resulting outer setup EXE through the same workflow. Verify its signature and timestamp, and compute the release checksum from the signed setup. Preserve the manifest and receipts from all signing steps with the build records.
 
 ## macOS arm64
+
+These steps reproduce the published `v0.1.0.16` package. Keep any candidate build and its records separate.
 
 Use an Apple Silicon host with Xcode Command Line Tools and Rust 1.100.0 from rustup. The recipe recreates the extracted GStreamer SDK, including its `pkg-config`, used by the release build. Run from the checkout root. The packaging shell uses `umask 022` so the station service account can traverse the installed application and binary directories.
 
@@ -118,6 +135,8 @@ The packager sets a relative loader path and applies an ad hoc signature to each
 The published v0.1.0.16 Apple silicon package goes through a separate GitHub Actions workflow for Developer ID signing, notarization, and stapling. [Verified signing run](https://github.com/scottconverse-apps/civiccast-lite-macos-signing/actions/runs/47208804968)
 
 ## Ubuntu 26.04 amd64
+
+These steps reproduce the published `v0.1.0.16` package. Keep any candidate build and its records separate.
 
 Use Ubuntu 26.04 on x86-64 and Rust 1.100.0 from rustup. The package combines GStreamer 1.28.6 core, the distro's matching 1.28-series plugin packages and two Rust plugins from crates.io. Use the pinned Cargo lockfiles. Keep the runtime's generated `PROVENANCE` for the exact distro package versions and bundled hashes.
 

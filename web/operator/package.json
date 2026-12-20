@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test src/*.test.ts",
+    "test:browser": "node --test tests/operator-browser.test.mjs tests/youtube-upload-browser.test.mjs",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && vite build"
   },
   "dependencies": {
@@ -15,6 +16,7 @@
     "@types/react": "19.1.12",
     "@types/react-dom": "19.1.9",
     "@vitejs/plugin-react": "5.0.2",
+    "playwright": "1.66.1",
     "typescript": "5.9.2",
     "vite": "7.3.7"
   }

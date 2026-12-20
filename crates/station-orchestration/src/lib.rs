@@ -69,7 +69,7 @@ use station_runtime::{
 };
 use station_schedule::{
     AssetReadiness, ChannelConfiguration, DispatchJob, DispatchStatus, HeadendProfileId,
-    HeadendSinkContract, MediaAsset, OutputProfileId, OutputSinkKind, ScheduleWindow,
+    HeadendSinkContract, MediaAsset, OutputProfileId, OutputSinkKind, ScheduleItem, ScheduleWindow,
 };
 use station_storage::{
     CaptionCueMissResolutionFence, CgSnapshotReadError, CgWriteError, ChannelCaptionMode,
@@ -355,6 +355,59 @@ fn indexed_resume_unavailable_message<'a>(
         }
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduledWindowDecision {
+    Future,
+    Active { media_offset_ms: u64 },
+    Ended { now_unix_ms: i64 },
+}
+
+fn recheck_scheduled_window<C>(
+    item: &ScheduleItem,
+    clock: &mut C,
+) -> Result<ScheduledWindowDecision, OrchestrationError>
+where
+    C: FnMut() -> Result<i64, OrchestrationError>,
+{
+    let now_unix_ms = clock()?;
+    let window = item
+        .window_at(now_unix_ms)
+        .map_err(|error| OrchestrationError::Storage(format!("{error:?}")))?;
+    Ok(match window {
+        ScheduleWindow::Future => ScheduledWindowDecision::Future,
+        ScheduleWindow::Active { media_offset_ms } => {
+            ScheduledWindowDecision::Active { media_offset_ms }
+        }
+        ScheduleWindow::Ended => ScheduledWindowDecision::Ended { now_unix_ms },
+    })
+}
+
+fn recheck_scheduled_take<C, P>(
+    item: &ScheduleItem,
+    media_path: &str,
+    initial_offset_ms: u64,
+    clock: &mut C,
+    prepare: P,
+) -> Result<Option<ScheduledWindowDecision>, OrchestrationError>
+where
+    C: FnMut() -> Result<i64, OrchestrationError>,
+    P: FnOnce(u64) -> Result<bool, OrchestrationError>,
+{
+    let decision = recheck_scheduled_window(item, clock)?;
+    if let ScheduledWindowDecision::Active { media_offset_ms } = decision
+        && indexed_resume_required(media_path, media_offset_ms)
+        && !indexed_resume_required(media_path, initial_offset_ms)
+    {
+        let ready = prepare(media_offset_ms)?;
+        let decision = recheck_scheduled_window(item, clock)?;
+        if !ready && matches!(decision, ScheduledWindowDecision::Active { .. }) {
+            return Ok(None);
+        }
+        return Ok(Some(decision));
+    }
+    Ok(Some(decision))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3397,38 +3450,18 @@ impl ChannelController {
         store: &StationStore,
         now_unix_ms: i64,
     ) -> Result<Option<DispatchTransition>, OrchestrationError> {
-        let jobs = store
-            .list_dispatch_jobs(&self.channel_id)
-            .map_err(OrchestrationError::Storage)?;
-        let mut first = None;
-        for job in jobs {
-            let window = job
-                .item
-                .window_at(now_unix_ms)
-                .map_err(|error| OrchestrationError::Storage(format!("{error:?}")))?;
-            if window == ScheduleWindow::Ended {
-                self.clear_indexed_resume_deferral(&job.report.report_id);
-                self.clear_prepared_indexed_resume(&job.report.report_id);
-            }
-            if window == ScheduleWindow::Ended
-                && matches!(
-                    job.report.dispatch_status,
-                    DispatchStatus::Pending | DispatchStatus::Queued
-                )
-            {
-                self.advance(
-                    store,
-                    &job.report.report_id,
-                    job.report.dispatch_status,
-                    DispatchStatus::Missed,
-                )?;
-                self.clear_indexed_resume_deferral(&job.report.report_id);
-                first.get_or_insert(DispatchTransition::Missed {
-                    report_id: job.report.report_id,
-                });
-            }
+        let mut ended_report_ids = Vec::new();
+        let result = retire_missed_dispatch_state(
+            store,
+            &self.channel_id,
+            now_unix_ms,
+            &mut ended_report_ids,
+        );
+        for report_id in ended_report_ids {
+            self.clear_indexed_resume_deferral(&report_id);
+            self.clear_prepared_indexed_resume(&report_id);
         }
-        Ok(first)
+        result
     }
 
     fn clear_indexed_resume_deferral(&mut self, report_id: &str) {
@@ -5035,6 +5068,18 @@ impl ChannelController {
         &mut self,
         now_unix_ms: i64,
     ) -> Result<Option<DispatchTransition>, OrchestrationError> {
+        let mut clock = || -> Result<i64, OrchestrationError> { Ok(now_unix_ms) };
+        self.run_once_with_clock(&mut clock)
+    }
+
+    fn run_once_with_clock<C>(
+        &mut self,
+        clock: &mut C,
+    ) -> Result<Option<DispatchTransition>, OrchestrationError>
+    where
+        C: FnMut() -> Result<i64, OrchestrationError>,
+    {
+        let now_unix_ms = clock()?;
         self.supervisor
             .ensure_running()
             .map_err(OrchestrationError::Worker)?;
@@ -5088,12 +5133,34 @@ impl ChannelController {
                 self.load_dispatch_job(&store, &job)?;
                 Some(DispatchTransition::Loaded { report_id })
             }
-            (DispatchStatus::Queued, ScheduleWindow::Active { media_offset_ms }) => {
-                if !self.ensure_indexed_resume_ready(&store, &job, media_offset_ms)? {
+            (
+                DispatchStatus::Queued,
+                ScheduleWindow::Active {
+                    media_offset_ms: initial_media_offset_ms,
+                },
+            ) => {
+                if !self.ensure_indexed_resume_ready(&store, &job, initial_media_offset_ms)? {
                     return Ok(live_transition.or(missed_transition));
                 }
                 let command_id = format!("take-{report_id}");
                 self.clear_caption_cues_before_source_transition(&command_id)?;
+                let media_offset_ms = match recheck_scheduled_take(
+                    &job.item,
+                    &job.asset.media_path,
+                    initial_media_offset_ms,
+                    clock,
+                    |offset| self.ensure_indexed_resume_ready(&store, &job, offset),
+                )? {
+                    Some(ScheduledWindowDecision::Active { media_offset_ms }) => media_offset_ms,
+                    Some(ScheduledWindowDecision::Ended { now_unix_ms }) => {
+                        let refreshed_missed =
+                            self.retire_missed_dispatches(&store, now_unix_ms)?;
+                        return Ok(live_transition.or(missed_transition).or(refreshed_missed));
+                    }
+                    Some(ScheduledWindowDecision::Future) | None => {
+                        return Ok(live_transition.or(missed_transition));
+                    }
+                };
                 let event = self
                     .supervisor
                     .command(
@@ -5228,14 +5295,34 @@ impl ChannelController {
                 self.mark_on_air_asset(job.asset.asset_id, *actual_on_air_at_unix_ms);
                 Some(DispatchTransition::OnAir { report_id })
             }
-            (DispatchStatus::Acknowledged, ScheduleWindow::Active { media_offset_ms })
-                if self.on_air_asset_id.as_deref() != Some(job.asset.asset_id.as_str()) =>
-            {
-                if !self.ensure_indexed_resume_ready(&store, &job, media_offset_ms)? {
+            (
+                DispatchStatus::Acknowledged,
+                ScheduleWindow::Active {
+                    media_offset_ms: initial_media_offset_ms,
+                },
+            ) if self.on_air_asset_id.as_deref() != Some(job.asset.asset_id.as_str()) => {
+                if !self.ensure_indexed_resume_ready(&store, &job, initial_media_offset_ms)? {
                     return Ok(live_transition.or(missed_transition));
                 }
                 let command_id = format!("reconcile-take-{report_id}");
                 self.clear_caption_cues_before_source_transition(&command_id)?;
+                let media_offset_ms = match recheck_scheduled_take(
+                    &job.item,
+                    &job.asset.media_path,
+                    initial_media_offset_ms,
+                    clock,
+                    |offset| self.ensure_indexed_resume_ready(&store, &job, offset),
+                )? {
+                    Some(ScheduledWindowDecision::Active { media_offset_ms }) => media_offset_ms,
+                    Some(ScheduledWindowDecision::Ended { now_unix_ms }) => {
+                        let refreshed_missed =
+                            self.retire_missed_dispatches(&store, now_unix_ms)?;
+                        return Ok(live_transition.or(missed_transition).or(refreshed_missed));
+                    }
+                    Some(ScheduledWindowDecision::Future) | None => {
+                        return Ok(live_transition.or(missed_transition));
+                    }
+                };
                 let event = self
                     .supervisor
                     .command(
@@ -5258,8 +5345,9 @@ impl ChannelController {
                         &event.event,
                     );
                 }
+                let observed_at_unix_ms = clock()?;
                 self.dispatch_due_caption_cues(&store, &job, media_offset_ms)?;
-                self.mark_on_air_asset(job.asset.asset_id, now_unix_ms);
+                self.mark_on_air_asset(job.asset.asset_id, observed_at_unix_ms);
                 Some(DispatchTransition::OnAir { report_id })
             }
             (DispatchStatus::Acknowledged, ScheduleWindow::Active { media_offset_ms }) => {
@@ -5497,6 +5585,41 @@ impl ChannelController {
         self.advance(store, report_id, expected, DispatchStatus::Error)?;
         Err(OrchestrationError::UnexpectedWorkerEvent)
     }
+}
+
+fn retire_missed_dispatch_state(
+    store: &StationStore,
+    channel_id: &str,
+    now_unix_ms: i64,
+    ended_report_ids: &mut Vec<String>,
+) -> Result<Option<DispatchTransition>, OrchestrationError> {
+    let jobs = store
+        .list_dispatch_jobs(channel_id)
+        .map_err(OrchestrationError::Storage)?;
+    let mut first = None;
+    for job in jobs {
+        let window = job
+            .item
+            .window_at(now_unix_ms)
+            .map_err(|error| OrchestrationError::Storage(format!("{error:?}")))?;
+        if window != ScheduleWindow::Ended {
+            continue;
+        }
+        let status = job.report.dispatch_status;
+        let report_id = job.report.report_id;
+        ended_report_ids.push(report_id.clone());
+        if matches!(status, DispatchStatus::Pending | DispatchStatus::Queued) {
+            match store.advance_dispatch_status(&report_id, status, DispatchStatus::Missed) {
+                Ok(true) => {}
+                Ok(false) => return Err(OrchestrationError::ConcurrentTransition),
+                Err(message) => return Err(OrchestrationError::Storage(message)),
+            }
+            if first.is_none() {
+                first = Some(DispatchTransition::Missed { report_id });
+            }
+        }
+    }
+    Ok(first)
 }
 
 fn on_air_source_started_at(
@@ -5752,15 +5875,16 @@ where
                 controllers.insert(channel.channel_id.clone(), controller);
             }
         }
-        let dispatch_now = system_time_millis()?;
         let mut failed = Vec::new();
         for (channel_id, controller) in &mut controllers {
-            let heartbeat_due = controller.heartbeat_due(dispatch_now);
+            let heartbeat_now = system_time_millis()?;
+            let heartbeat_due = controller.heartbeat_due(heartbeat_now);
             let result = (|| {
                 if heartbeat_due {
-                    controller.poll_health(dispatch_now)?;
+                    controller.poll_health(heartbeat_now)?;
                 }
-                controller.run_once(dispatch_now)
+                let mut clock = system_time_millis;
+                controller.run_once_with_clock(&mut clock)
             })();
             on_alive();
             match result {
@@ -5787,11 +5911,12 @@ where
                     // block on the same database that caused the failure. Never
                     // attribute an exit produced by this teardown to the root error.
                     let termination_error = controller.supervisor.force_terminate().err();
+                    let failure_now = system_time_millis().unwrap_or(heartbeat_now);
                     if let Some(termination_error) = termination_error {
                         let evidence_result = record_channel_failure(
                             &store,
                             channel_id,
-                            dispatch_now,
+                            failure_now,
                             &error,
                             Some(&termination_error),
                         );
@@ -5802,13 +5927,13 @@ where
                         }
                         return Err(OrchestrationError::Worker(termination_error));
                     }
-                    fail_active_takeover(&store, channel_id, dispatch_now, &error)?;
-                    record_channel_failure(&store, channel_id, dispatch_now, &error, None)?;
+                    fail_active_takeover(&store, channel_id, failure_now, &error)?;
+                    record_channel_failure(&store, channel_id, failure_now, &error, None)?;
                     let attempts = restart_attempts.entry(channel_id.clone()).or_default();
                     *attempts = attempts.saturating_add(1);
                     restart_after.insert(
                         channel_id.clone(),
-                        dispatch_now.saturating_add(restart_backoff_ms(*attempts)),
+                        failure_now.saturating_add(restart_backoff_ms(*attempts)),
                     );
                     failed.push(channel_id.clone());
                 }
@@ -5821,6 +5946,7 @@ where
         }
         for channel in &channels {
             if !channel.enabled || !controllers.contains_key(&channel.channel_id) {
+                let proof_now = system_time_millis()?;
                 let output_detail = if channel.enabled {
                     "Output loudness proof failed because the channel has no active controller; restore channel output and submit a new proof job."
                 } else {
@@ -5830,7 +5956,7 @@ where
                     &store,
                     database_path,
                     &channel.channel_id,
-                    dispatch_now,
+                    proof_now,
                     output_detail,
                 )?;
                 let caption_detail = if channel.enabled {
@@ -5842,7 +5968,7 @@ where
                     &store,
                     database_path,
                     &channel.channel_id,
-                    dispatch_now,
+                    proof_now,
                     caption_detail,
                 )?;
             }
@@ -5854,15 +5980,16 @@ where
         // reporting lane is recoverable and must not terminate on-air control.
         if let Some(profile) = store.read_profile().map_err(OrchestrationError::Storage)? {
             for channel in channels.iter().filter(|channel| channel.enabled) {
+                let projection_now = system_time_millis()?;
                 if next_asrun_projection_after
                     .get(&channel.channel_id)
-                    .is_some_and(|after| dispatch_now < *after)
+                    .is_some_and(|after| projection_now < *after)
                 {
                     continue;
                 }
                 next_asrun_projection_after.insert(
                     channel.channel_id.clone(),
-                    dispatch_now.saturating_add(ASRUN_PROJECTION_INTERVAL_MS),
+                    projection_now.saturating_add(ASRUN_PROJECTION_INTERVAL_MS),
                 );
                 let journal = journal_root.join(format!("{}.tlj", channel.channel_id));
                 if journal.is_file() {
@@ -5872,7 +5999,7 @@ where
                         &format!("station-worker-{}", channel.channel_id),
                         &channel.channel_id,
                         &profile.profile.timezone,
-                        dispatch_now,
+                        projection_now,
                         // This lane is deliberately at least 60 seconds away
                         // from the 50 ms reconciliation loop. Authenticate the
                         // durable prefix every reporting pass so a same-file,
@@ -5884,7 +6011,7 @@ where
                             resolve_asrun_projection_alert_after_catch_up(
                                 &store,
                                 &channel.channel_id,
-                                dispatch_now,
+                                projection_now,
                             )?;
                         }
                         Err(error) => {
@@ -5895,7 +6022,7 @@ where
                                 &store,
                                 &channel.channel_id,
                                 &detail,
-                                dispatch_now,
+                                projection_now,
                                 &error,
                             )?;
                         }
@@ -6244,18 +6371,19 @@ fn replay_scheduled_take_journal(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveRecordingCapture, CaptionCaptureTiming, CgSnapshotState, OrchestrationError,
-        OutputExpectation, PublishedRecordingAsset, ReadyRecordingCapture,
-        RecordingFinalizationTask, caption_capture_timing, caption_miss_reason_for_attempt_failure,
-        capture_duration_for_sample, cleanup_orphan_output_proof_artifacts, due_caption_cues,
-        expire_due_bulletins, generate_live_arm_token, hash_capture,
-        indexed_resume_authority_missing, indexed_resume_required,
-        indexed_resume_unavailable_message, is_abort_confirmation, lease_renewal_due,
-        managed_cg_image_root, observe_asrun_projection_alert_failure, observe_caption_cue_misses,
-        on_air_source_started_at, promote_caption_proof_artifact, proof_artifact_path,
-        proof_bindings_match, ready_duration_is_bounded,
+        ActiveRecordingCapture, CaptionCaptureTiming, CgSnapshotState, DispatchTransition,
+        OrchestrationError, OutputExpectation, PublishedRecordingAsset, ReadyRecordingCapture,
+        RecordingFinalizationTask, ScheduledWindowDecision, caption_capture_timing,
+        caption_miss_reason_for_attempt_failure, capture_duration_for_sample,
+        cleanup_orphan_output_proof_artifacts, due_caption_cues, expire_due_bulletins,
+        generate_live_arm_token, hash_capture, indexed_resume_authority_missing,
+        indexed_resume_required, indexed_resume_unavailable_message, is_abort_confirmation,
+        lease_renewal_due, managed_cg_image_root, observe_asrun_projection_alert_failure,
+        observe_caption_cue_misses, on_air_source_started_at, promote_caption_proof_artifact,
+        proof_artifact_path, proof_bindings_match, ready_duration_is_bounded,
+        recheck_scheduled_take, recheck_scheduled_window,
         resolve_asrun_projection_alert_after_catch_up, resolve_caption_cue_miss_after_admission,
-        resolved_snapshot_to_protocol, stalled_required_output,
+        resolved_snapshot_to_protocol, retire_missed_dispatch_state, stalled_required_output,
     };
     use sha2::{Digest, Sha256};
     use station_captions::{
@@ -6281,7 +6409,7 @@ mod tests {
     use station_runtime::{CommandAttemptFailure, SupervisorError};
     use station_schedule::{
         AssetReadiness, ChannelConfiguration, DispatchStatus, MediaAsset, OutputProfileId,
-        OutputSinkConfiguration, ScheduleItem, ScheduleState,
+        OutputSinkConfiguration, ScheduleItem, ScheduleState, ScheduleWindow,
     };
     use station_schedule_automation::{
         AssetPickStrategy, AssetPredicate, DaypartBlock, LocalDate, RecurrenceTimeZone,
@@ -6397,6 +6525,187 @@ mod tests {
             2_000
         );
     }
+    fn scheduled_window_item(
+        item_id: &str,
+        starts_at_unix_ms: i64,
+        duration_ms: u64,
+    ) -> ScheduleItem {
+        ScheduleItem {
+            item_id: item_id.into(),
+            revision: 1,
+            channel_id: CHANNEL_ID.into(),
+            asset_id: "a".repeat(64),
+            title: "Scheduled window recheck".into(),
+            starts_at_unix_ms,
+            duration_ms,
+            state: ScheduleState::Draft,
+        }
+    }
+
+    #[test]
+    fn scheduled_take_rechecks_incremented_clock_after_blocking_caption_clear() {
+        let item = scheduled_window_item("fa000000-0000-4000-8000-000000000001", 1_000, 10_000);
+        let mut readings = [1_500_i64, 4_500_i64].into_iter();
+        let initial_now = readings.next().unwrap();
+        assert_eq!(
+            item.window_at(initial_now).unwrap(),
+            ScheduleWindow::Active {
+                media_offset_ms: 500
+            }
+        );
+        let mut clock = || {
+            readings
+                .next()
+                .ok_or_else(|| OrchestrationError::Clock("test clock exhausted".into()))
+        };
+
+        assert_eq!(
+            recheck_scheduled_window(&item, &mut clock).unwrap(),
+            ScheduledWindowDecision::Active {
+                media_offset_ms: 3_500
+            }
+        );
+    }
+
+    #[test]
+    fn scheduled_take_rechecks_window_after_indexed_resume_preparation() {
+        let item = scheduled_window_item("fa000000-0000-4000-8000-000000000002", 1_000, 2_000);
+        let now = std::cell::Cell::new(1_200);
+        let mut clock = || Ok(now.get());
+
+        let decision = recheck_scheduled_take(&item, "meeting.ts", 0, &mut clock, |offset| {
+            assert_eq!(offset, 200);
+            now.set(3_000);
+            Ok(true)
+        });
+
+        assert_eq!(
+            decision.unwrap(),
+            Some(ScheduledWindowDecision::Ended { now_unix_ms: 3_000 })
+        );
+    }
+
+    #[test]
+    fn scheduled_take_uses_a_fresh_clock_for_each_channel() {
+        let first_channel =
+            scheduled_window_item("fa000000-0000-4000-8000-000000000011", 1_000, 20_000);
+        let second_channel =
+            scheduled_window_item("fa000000-0000-4000-8000-000000000012", 2_000, 20_000);
+        let mut readings = [2_000_i64, 7_500_i64].into_iter();
+        let mut clock = || {
+            readings
+                .next()
+                .ok_or_else(|| OrchestrationError::Clock("test clock exhausted".into()))
+        };
+
+        assert_eq!(
+            recheck_scheduled_window(&first_channel, &mut clock).unwrap(),
+            ScheduledWindowDecision::Active {
+                media_offset_ms: 1_000
+            }
+        );
+        assert_eq!(
+            recheck_scheduled_window(&second_channel, &mut clock).unwrap(),
+            ScheduledWindowDecision::Active {
+                media_offset_ms: 5_500
+            },
+            "the second channel must not reuse the first channel's wall time"
+        );
+    }
+
+    #[test]
+    fn expired_scheduled_take_after_blocking_caption_clear_is_missed_not_taken() {
+        const ITEM_ID: &str = "fa000000-0000-4000-8000-000000000021";
+        const REPORT_ID: &str = "expired-scheduled-take-report";
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("station.db");
+        let media = root.path().join("expired-scheduled-take.ts");
+        std::fs::write(&media, b"expired scheduled take fixture").unwrap();
+        let store = StationStore::open(&database).unwrap();
+        put_channel(&store, CHANNEL_ID);
+        let asset_id = "a".repeat(64);
+        store
+            .put_media_asset(&MediaAsset {
+                asset_id: asset_id.clone(),
+                media_path: media.to_string_lossy().into_owned(),
+                duration_ms: 2_000,
+                readiness: AssetReadiness::Ready,
+            })
+            .unwrap();
+        let item = scheduled_window_item(ITEM_ID, 1_000, 2_000);
+        store.put_schedule_item(&item).unwrap();
+        let report = store
+            .commit_schedule(
+                REPORT_ID,
+                "expired-scheduled-take-plan",
+                ITEM_ID,
+                "test-harness",
+                2_000,
+                "Scheduled take expiry fixture",
+            )
+            .unwrap();
+        assert!(
+            store
+                .advance_dispatch_status(
+                    &report.report_id,
+                    DispatchStatus::Pending,
+                    DispatchStatus::Queued,
+                )
+                .unwrap()
+        );
+
+        let mut active_ended = Vec::new();
+        let active_transition =
+            retire_missed_dispatch_state(&store, CHANNEL_ID, 2_500, &mut active_ended).unwrap();
+        assert_eq!(active_transition, None);
+        assert!(active_ended.is_empty());
+        assert_eq!(
+            store
+                .read_commit_report(REPORT_ID)
+                .unwrap()
+                .unwrap()
+                .dispatch_status,
+            DispatchStatus::Queued
+        );
+
+        let mut readings = [2_500_i64, 3_000_i64].into_iter();
+        let initial_now = readings.next().unwrap();
+        assert_eq!(
+            item.window_at(initial_now).unwrap(),
+            ScheduleWindow::Active {
+                media_offset_ms: 1_500
+            }
+        );
+        let mut clock = || {
+            readings
+                .next()
+                .ok_or_else(|| OrchestrationError::Clock("test clock exhausted".into()))
+        };
+        assert_eq!(
+            recheck_scheduled_window(&item, &mut clock).unwrap(),
+            ScheduledWindowDecision::Ended { now_unix_ms: 3_000 }
+        );
+
+        let mut ended_reports = Vec::new();
+        let missed_transition =
+            retire_missed_dispatch_state(&store, CHANNEL_ID, 3_000, &mut ended_reports).unwrap();
+        assert_eq!(
+            missed_transition,
+            Some(DispatchTransition::Missed {
+                report_id: REPORT_ID.into()
+            })
+        );
+        assert_eq!(ended_reports, vec![REPORT_ID.to_string()]);
+        assert_eq!(
+            store
+                .read_commit_report(REPORT_ID)
+                .unwrap()
+                .unwrap()
+                .dispatch_status,
+            DispatchStatus::Missed
+        );
+    }
+
     const CAPTION_PROOF_JOB_ID: &str = "caaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const OUTPUT_SINK_ID: &str = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
     const SOURCE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";

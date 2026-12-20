@@ -62,7 +62,7 @@ This feature belongs to the main branch and is absent from the v0.1.0.16 prerele
 
 **Watch-link behavior.** Private links work for authorized viewers. Unlisted links work for anyone with the link. Public links are broadly visible.
 
-**Exceptions.** If the connection expired, ask the administrator to reconnect the same channel. If status is **Needs review**, check YouTube Studio before another attempt.
+**Exceptions.** If the connection expired, ask the administrator to reconnect the same channel. If status is **Needs review**, check the original destination in YouTube Studio. If the job has a known video for the currently connected channel, **Check processing again** checks that video without uploading it again.
 
 Live outputs use an independent RTMP configuration.
 

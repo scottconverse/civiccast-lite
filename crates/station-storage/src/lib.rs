@@ -40,6 +40,8 @@ pub use automation_execution_controller::{
     run_automation_execution_controller_iteration_with_stop_and_elapsed,
     run_automation_execution_queue_controller, run_automation_execution_queue_iteration,
 };
+#[cfg(test)]
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_void};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
@@ -981,6 +983,52 @@ pub struct OperatorSessionAuthority {
     pub session: OperatorSession,
 }
 
+/// Bump when station-store initialization, migrations, or required schema
+/// objects change in a way that must run once against an existing database.
+const STATION_STORE_SCHEMA_REVISION: i64 = 1;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct StationStoreOpenOperationCounts {
+    full_initializations: u64,
+    caption_cue_miss_validations: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STATION_STORE_OPEN_OPERATION_COUNTS: Cell<StationStoreOpenOperationCounts> =
+        Cell::new(StationStoreOpenOperationCounts::default());
+}
+
+#[cfg(test)]
+fn station_store_open_operation_counts() -> StationStoreOpenOperationCounts {
+    STATION_STORE_OPEN_OPERATION_COUNTS.with(|counts| counts.get())
+}
+
+#[cfg(test)]
+fn record_station_store_full_initialization() {
+    STATION_STORE_OPEN_OPERATION_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.full_initializations += 1;
+        counts.set(value);
+    });
+}
+
+#[cfg(test)]
+fn record_caption_cue_miss_validation() {
+    STATION_STORE_OPEN_OPERATION_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.caption_cue_miss_validations += 1;
+        counts.set(value);
+    });
+}
+
+#[cfg(not(test))]
+fn record_station_store_full_initialization() {}
+
+#[cfg(not(test))]
+fn record_caption_cue_miss_validation() {}
+
 pub struct StationStore {
     database: *mut Sqlite3,
     _data_root: PathBuf,
@@ -1112,7 +1160,17 @@ impl StationStore {
                 "station-store initialization fence was abandoned; recovery is required".into(),
             );
         }
-        store.execute("PRAGMA busy_timeout=5000;")?;
+        store.execute("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
+        if store.station_store_is_ready()? {
+            // The persisted proof is invalidated by schema-cookie changes and by
+            // trigger-maintained caption-cue mutation generations. Keep the cheap
+            // per-open guards and self-healing defaults on this path.
+            store.reject_reserved_operator_account_identity()?;
+            store.seed_default_alert_rules()?;
+            store.seed_default_self_test_schedules()?;
+            return Ok(store);
+        }
+        record_station_store_full_initialization();
         store.execute(
             "PRAGMA journal_mode=WAL;\
              PRAGMA foreign_keys=ON;\
@@ -1494,7 +1552,132 @@ impl StationStore {
         )?;
         store.seed_default_alert_rules()?;
         store.seed_default_self_test_schedules()?;
+        store.initialize_station_store_readiness()?;
         Ok(store)
+    }
+
+    fn station_store_is_ready(&self) -> Result<bool, String> {
+        let journal_mode = {
+            let statement = self.prepare("PRAGMA journal_mode")?;
+            match unsafe { sqlite3_step(statement.raw) } {
+                SQLITE_ROW => column_text(statement.raw, 0)?,
+                _ => return Err(sqlite_error(self.database)),
+            }
+        };
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Ok(false);
+        }
+        if !self.sqlite_table_exists("station_store_readiness")? {
+            return Ok(false);
+        }
+        let schema_cookie = self.sqlite_pragma_i64("schema_version")?;
+        let readiness = {
+            let statement = self.prepare(
+                "SELECT schema_revision,schema_cookie,cue_miss_generation,validated_cue_miss_generation \
+                 FROM station_store_readiness WHERE singleton=1",
+            )?;
+            match unsafe { sqlite3_step(statement.raw) } {
+                SQLITE_ROW => Some((
+                    unsafe { sqlite3_column_int64(statement.raw, 0) },
+                    unsafe { sqlite3_column_int64(statement.raw, 1) },
+                    unsafe { sqlite3_column_int64(statement.raw, 2) },
+                    unsafe { sqlite3_column_int64(statement.raw, 3) },
+                )),
+                SQLITE_DONE => None,
+                _ => return Err(sqlite_error(self.database)),
+            }
+        };
+        let Some((schema_revision, stored_cookie, cue_generation, validated_generation)) =
+            readiness
+        else {
+            return Ok(false);
+        };
+        if schema_revision != STATION_STORE_SCHEMA_REVISION
+            || stored_cookie != schema_cookie
+            || cue_generation != validated_generation
+        {
+            return Ok(false);
+        }
+        if !self.sqlite_table_exists("caption_cue_miss_schema_version")? {
+            return Ok(false);
+        }
+        let cue_schema_version = {
+            let statement = self.prepare(
+                "SELECT schema_version FROM caption_cue_miss_schema_version WHERE singleton=1",
+            )?;
+            match unsafe { sqlite3_step(statement.raw) } {
+                SQLITE_ROW => Some(unsafe { sqlite3_column_int64(statement.raw, 0) }),
+                SQLITE_DONE => None,
+                _ => return Err(sqlite_error(self.database)),
+            }
+        };
+        Ok(cue_schema_version == Some(2))
+    }
+
+    fn initialize_station_store_readiness(&self) -> Result<(), String> {
+        self.execute("BEGIN IMMEDIATE")?;
+        let outcome = self.validate_and_record_station_store_readiness();
+        self.finish_transaction(outcome)
+    }
+
+    fn validate_and_record_station_store_readiness(&self) -> Result<(), String> {
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS station_store_readiness (\
+               singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
+               schema_revision INTEGER NOT NULL CHECK (schema_revision >= 1),\
+               schema_cookie INTEGER NOT NULL CHECK (schema_cookie >= 0),\
+               cue_miss_generation INTEGER NOT NULL CHECK (cue_miss_generation >= 0),\
+               validated_cue_miss_generation INTEGER NOT NULL CHECK (validated_cue_miss_generation >= 0),\
+               CHECK (validated_cue_miss_generation <= cue_miss_generation)\
+             );\
+             CREATE TRIGGER IF NOT EXISTS caption_cue_miss_evidence_readiness_insert \
+               AFTER INSERT ON caption_cue_miss_evidence \
+               BEGIN UPDATE station_store_readiness SET cue_miss_generation=cue_miss_generation+1 WHERE singleton=1; END;\
+             CREATE TRIGGER IF NOT EXISTS caption_cue_miss_terminals_readiness_insert \
+               AFTER INSERT ON caption_cue_miss_terminals \
+               BEGIN UPDATE station_store_readiness SET cue_miss_generation=cue_miss_generation+1 WHERE singleton=1; END;",
+        )?;
+        // Verify the evidence under the same write lock that publishes its proof.
+        self.validate_caption_cue_miss_evidence_correspondence()?;
+        let schema_cookie = self.sqlite_pragma_i64("schema_version")?;
+        let statement = self.prepare(
+            "INSERT INTO station_store_readiness(\
+               singleton,schema_revision,schema_cookie,cue_miss_generation,validated_cue_miss_generation\
+             ) VALUES(1,?1,?2,0,0) \
+             ON CONFLICT(singleton) DO UPDATE SET \
+               schema_revision=excluded.schema_revision,\
+               schema_cookie=excluded.schema_cookie,\
+               validated_cue_miss_generation=station_store_readiness.cue_miss_generation",
+        )?;
+        bind_i64(
+            self.database,
+            statement.raw,
+            1,
+            STATION_STORE_SCHEMA_REVISION,
+        )?;
+        bind_i64(self.database, statement.raw, 2, schema_cookie)?;
+        expect_done(self.database, statement.raw)
+    }
+
+    fn mark_caption_cue_miss_evidence_validated(&self) -> Result<(), String> {
+        self.execute(
+            "UPDATE station_store_readiness \
+             SET validated_cue_miss_generation=cue_miss_generation \
+             WHERE singleton=1",
+        )
+    }
+
+    fn sqlite_pragma_i64(&self, pragma: &str) -> Result<i64, String> {
+        debug_assert!(
+            pragma
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        );
+        let statement = self.prepare(&format!("PRAGMA {pragma}"))?;
+        match unsafe { sqlite3_step(statement.raw) } {
+            SQLITE_ROW => Ok(unsafe { sqlite3_column_int64(statement.raw, 0) }),
+            _ => Err(sqlite_error(self.database)),
+        }
     }
 
     fn initialize_commissioning_support_bundle_schema(&self) -> Result<(), String> {
@@ -7965,6 +8148,7 @@ impl StationStore {
                 return Ok(());
             }
             self.validate_caption_cue_miss_evidence_correspondence()?;
+            self.mark_caption_cue_miss_evidence_validated()?;
             if newly_terminal == 0 {
                 return Ok(());
             }
@@ -15613,6 +15797,7 @@ impl StationStore {
     }
 
     fn validate_caption_cue_miss_evidence_correspondence(&self) -> Result<(), String> {
+        record_caption_cue_miss_validation();
         if !self.caption_cue_miss_schema_is_canonical()? {
             return Err("caption cue miss schema is not canonical".into());
         }
@@ -22252,6 +22437,253 @@ mod tests {
             "the next opener must rerun and complete schema initialization"
         );
         drop(repaired);
+        std::fs::remove_dir_all(data_root).unwrap();
+    }
+
+    #[test]
+    fn steady_state_open_skips_full_initialization_and_cue_correspondence_scan() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root =
+            std::env::temp_dir().join(format!("townlight-steady-state-open-{nonce}"));
+        let database = data_root.join("station.db");
+
+        let before_first = station_store_open_operation_counts();
+        let first = StationStore::open(&database).unwrap();
+        let after_first = station_store_open_operation_counts();
+        assert_eq!(
+            after_first.full_initializations - before_first.full_initializations,
+            1,
+            "first open must perform full schema initialization"
+        );
+        assert!(
+            after_first.caption_cue_miss_validations
+                - before_first.caption_cue_miss_validations
+                >= 1,
+            "first open must verify caption cue evidence correspondence"
+        );
+        let schema_cookie = first.sqlite_pragma_i64("schema_version").unwrap();
+        assert_eq!(
+            row_count(
+                &first,
+                &format!(
+                    "SELECT COUNT(*) FROM station_store_readiness \
+                     WHERE singleton=1 AND schema_revision={STATION_STORE_SCHEMA_REVISION} \
+                       AND schema_cookie={schema_cookie} \
+                       AND cue_miss_generation=validated_cue_miss_generation"
+                ),
+            ),
+            1,
+            "full initialization must record a current readiness proof"
+        );
+        assert_eq!(
+            row_count(
+                &first,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (\
+                   'caption_cue_miss_evidence_readiness_insert',\
+                   'caption_cue_miss_terminals_readiness_insert'\
+                 )",
+            ),
+            2,
+            "cue evidence mutations must invalidate the readiness proof"
+        );
+        drop(first);
+
+        let before_reopen = station_store_open_operation_counts();
+        let reopened = StationStore::open(&database).unwrap();
+        let after_reopen = station_store_open_operation_counts();
+        assert_eq!(
+            after_reopen.full_initializations - before_reopen.full_initializations,
+            0,
+            "a verified unchanged database must not rerun schema initialization"
+        );
+        assert_eq!(
+            after_reopen.caption_cue_miss_validations
+                - before_reopen.caption_cue_miss_validations,
+            0,
+            "a verified unchanged database must not repeat the growing cue scan"
+        );
+        assert_eq!(
+            reopened.sqlite_pragma_i64("schema_version").unwrap(),
+            schema_cookie,
+            "steady-state open must not execute DDL"
+        );
+        assert_eq!(row_count(&reopened, "SELECT COUNT(*) FROM station_profile"), 0);
+        drop(reopened);
+        std::fs::remove_dir_all(data_root).unwrap();
+    }
+
+    #[test]
+    fn ready_open_revalidates_after_caption_cue_evidence_insertion() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root =
+            std::env::temp_dir().join(format!("townlight-ready-cue-mutation-{nonce}"));
+        let database = data_root.join("station.db");
+        let store = StationStore::open(&database).unwrap();
+        let evidence = CaptionCueMissEvidence {
+            channel_id: "channel-a".into(),
+            report_id: "report-a".into(),
+            track_id: "track-a".into(),
+            track_revision: 1,
+            cue_id: "cue-a".into(),
+            reason: CaptionCueMissReason::WorkerDidNotAcknowledge,
+            media_offset_ms: 1_000,
+            observed_at_unix_ms: 100,
+        };
+        store
+            .observe_caption_cue_misses_and_route(std::slice::from_ref(&evidence))
+            .unwrap();
+        drop(store);
+
+        let before_ready = station_store_open_operation_counts();
+        let reopened = StationStore::open(&database).unwrap();
+        let after_ready = station_store_open_operation_counts();
+        assert_eq!(
+            after_ready.full_initializations - before_ready.full_initializations,
+            0,
+            "validated cue evidence should leave the readiness proof current"
+        );
+        assert_eq!(
+            after_ready.caption_cue_miss_validations - before_ready.caption_cue_miss_validations,
+            0,
+            "validated cue evidence should keep steady-state opens off the scan path"
+        );
+
+        reopened
+            .execute(
+                "INSERT INTO caption_cue_miss_terminals VALUES(\
+                   'channel-a','report-a','track-a',1,'orphan',\
+                   'expired-before-admission',500,100)",
+            )
+            .unwrap();
+        drop(reopened);
+
+        let before_corrupt_open = station_store_open_operation_counts();
+        let error = match StationStore::open(&database) {
+            Ok(_) => panic!("orphaned caption evidence must fail verified startup"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("caption cue miss terminal is orphaned"),
+            "unexpected readiness fallback error: {error}"
+        );
+        let after_corrupt_open = station_store_open_operation_counts();
+        assert_eq!(
+            after_corrupt_open.full_initializations
+                - before_corrupt_open.full_initializations,
+            1,
+            "any cue evidence insertion must force verified startup"
+        );
+        assert!(
+            after_corrupt_open.caption_cue_miss_validations
+                - before_corrupt_open.caption_cue_miss_validations
+                >= 1,
+            "the fallback must run the correspondence scan and detect corruption"
+        );
+        std::fs::remove_dir_all(data_root).unwrap();
+    }
+
+    #[test]
+    fn ready_open_revalidates_after_schema_change() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root =
+            std::env::temp_dir().join(format!("townlight-ready-schema-change-{nonce}"));
+        let database = data_root.join("station.db");
+        let store = StationStore::open(&database).unwrap();
+        store
+            .execute("CREATE TABLE ready_open_schema_probe(probe_id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let schema_cookie = store.sqlite_pragma_i64("schema_version").unwrap();
+        drop(store);
+
+        let before_reopen = station_store_open_operation_counts();
+        let reopened = StationStore::open(&database).unwrap();
+        let after_reopen = station_store_open_operation_counts();
+        assert_eq!(
+            after_reopen.full_initializations - before_reopen.full_initializations,
+            1,
+            "a schema-cookie change must invalidate the readiness proof"
+        );
+        assert!(
+            after_reopen.caption_cue_miss_validations
+                - before_reopen.caption_cue_miss_validations
+                >= 1,
+            "verified startup must re-run after schema drift"
+        );
+        assert_eq!(
+            reopened.sqlite_pragma_i64("schema_version").unwrap(),
+            schema_cookie,
+            "re-verification must record the current schema cookie"
+        );
+        assert_eq!(
+            row_count(
+                &reopened,
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type='table' AND name='ready_open_schema_probe'"
+            ),
+            1
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(data_root).unwrap();
+    }
+
+    #[test]
+    fn ready_open_keeps_abandonment_guard_and_revalidates_a_replacement_file() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root =
+            std::env::temp_dir().join(format!("townlight-ready-guard-replacement-{nonce}"));
+        let database = data_root.join("station.db");
+        let store = StationStore::open(&database).unwrap();
+        drop(store);
+
+        let pinned = station_maintenance::pin_station_database(&data_root, &database).unwrap();
+        *abandon_next_store_initialization().lock().unwrap() = Some(pinned.identity());
+        drop(pinned);
+        let before_abandoned = station_store_open_operation_counts();
+        assert!(
+            StationStore::open(&database).is_err(),
+            "an abandoned fence must fail even with a current readiness proof"
+        );
+        let after_abandoned = station_store_open_operation_counts();
+        assert_eq!(
+            after_abandoned.full_initializations - before_abandoned.full_initializations,
+            0,
+            "abandonment must fail before either open path"
+        );
+        for candidate in [
+            database.clone(),
+            PathBuf::from(format!("{}-wal", database.display())),
+            PathBuf::from(format!("{}-shm", database.display())),
+        ] {
+            let _ = std::fs::remove_file(candidate);
+        }
+
+        let before_replacement = station_store_open_operation_counts();
+        let replaced = StationStore::open(&database).unwrap();
+        let after_replacement = station_store_open_operation_counts();
+        assert_eq!(
+            after_replacement.full_initializations - before_replacement.full_initializations,
+            1,
+            "a replacement database file must not reuse the prior file's proof"
+        );
+        assert!(
+            after_replacement.caption_cue_miss_validations
+                - before_replacement.caption_cue_miss_validations
+                >= 1
+        );
+        assert_eq!(row_count(&replaced, "SELECT COUNT(*) FROM station_profile"), 0);
+        drop(replaced);
         std::fs::remove_dir_all(data_root).unwrap();
     }
 

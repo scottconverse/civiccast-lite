@@ -1,5 +1,6 @@
 // @ts-nocheck
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   adaptersForFeature,
@@ -45,4 +46,19 @@ test("operator-facing status never inflates connection evidence", () => {
   assert.equal(automationStatusLabel("passed"), "Connection verified");
   assert.equal(automationStatusLabel("stale_candidate"), "Retest after software update");
   assert.equal(automationStatusLabel("not_tested"), "Connection not tested");
+});
+
+test("automation authority hides missing-policy and role states until the current read succeeds", () => {
+  const panel = readFileSync(new URL("./automation.tsx", import.meta.url), "utf8");
+  assert.match(panel, /const request = requestGate\.current\.begin\("automation"\);/);
+  assert.match(panel, /if \(!requestGate\.current\.accepts\(request, "automation"\)\) return false;/);
+  assert.match(panel, /setLoaded\(false\);/);
+  assert.match(panel, /Automation authority has not been confirmed/);
+  assert.match(panel, /Retry automation authority/);
+  assert.match(panel, /if \(blocked \|\| !loaded \|\| !setupAdmin \|\| busyFeature !== null\) return;/);
+  assert.match(panel, /const refreshed = await load\(\);/);
+  assert.match(panel, /if \(refreshed\) \{/);
+  assert.match(panel, /\{loading \? <section className="panel" aria-live="polite">/);
+  assert.match(panel, /: !loaded \? <section className="panel">/);
+  assert.match(panel, /return \(\) => \{ requestGate\.current\.invalidate\(\); \};/);
 });

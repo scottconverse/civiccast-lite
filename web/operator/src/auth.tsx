@@ -1,5 +1,5 @@
-import { FormEvent, ReactNode, useCallback, useEffect, useState } from "react";
-import { AUTH_GATE_EVENT, ApiError, AuthGate, apiRequest } from "./api-client";
+import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { AUTH_GATE_EVENT, ApiError, AuthGate, LatestRequestGate, apiRequest } from "./api-client";
 import { consumeBootstrapCapability, retainRecoveryCodesBeforeSessionVerification, submitBootstrapCapability } from "./auth-contract";
 
 interface Session {
@@ -26,6 +26,10 @@ export function AuthBoundary({ children }: { children: ReactNode }) {
   const [savedCodes, setSavedCodes] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [gateError, setGateError] = useState<string | null>(null);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const statusRequest = useRef(new LatestRequestGate());
 
   const verifySession = useCallback(async () => {
     const verified = await apiRequest<{ session: Session }>("/api/v1/auth/session");
@@ -35,22 +39,34 @@ export function AuthBoundary({ children }: { children: ReactNode }) {
   }, []);
 
   const loadStatus = useCallback(async () => {
+    const request = statusRequest.current.begin("auth-status");
+    setGateError(null);
     try {
       const status = await apiRequest<AuthStatus>("/api/v1/auth/status");
+      if (!statusRequest.current.accepts(request, "auth-status")) return;
       if (status.state === "authenticated") await verifySession();
       else { setSession(null); setGate(status.state); }
     } catch (problem) {
+      if (!statusRequest.current.accepts(request, "auth-status")) return;
       if (problem instanceof ApiError && problem.status === 428) setGate("bootstrap_required");
       else if (problem instanceof ApiError && problem.status === 401) setGate("login_required");
-      else { setNotice(problem instanceof Error ? problem.message : "Authentication status could not be read."); setGate("login_required"); }
+      else {
+        setSession(null);
+        setGate("login_required");
+        setGateError(problem instanceof Error ? problem.message : "The station service did not respond. Check that CivicCast Lite is running, then try again.");
+      }
     }
   }, [verifySession]);
 
-  useEffect(() => { void loadStatus(); }, [loadStatus]);
+  useEffect(() => {
+    void loadStatus();
+    return () => { statusRequest.current.invalidate(); };
+  }, [loadStatus]);
   useEffect(() => {
     const handler = (event: Event) => {
       const next = (event as CustomEvent<AuthGate>).detail;
-      setSession(null); setGate(next);
+      statusRequest.current.invalidate();
+      setSession(null); setGate(next); setGateError(null); setLogoutError(null); setLogoutBusy(false);
       if (next === "bootstrap_required") void loadStatus();
     };
     window.addEventListener(AUTH_GATE_EVENT, handler);
@@ -85,8 +101,17 @@ export function AuthBoundary({ children }: { children: ReactNode }) {
   }
 
   async function logout() {
-    await apiRequest("/api/v1/auth/logout", { method: "POST", body: "{}" });
-    setSession(null); setGate("login_required"); setNotice("Signed out.");
+    if (logoutBusy) return;
+    setLogoutBusy(true);
+    setLogoutError(null);
+    try {
+      await apiRequest("/api/v1/auth/logout", { method: "POST", body: "{}" });
+      setSession(null); setGate("login_required"); setNotice("Signed out.");
+    } catch (problem) {
+      setLogoutError(problem instanceof Error ? problem.message : "Sign out failed. Check that CivicCast Lite is running, then try again.");
+    } finally {
+      setLogoutBusy(false);
+    }
   }
 
   async function changePassword(currentPassword: string, newPassword: string) {
@@ -94,11 +119,24 @@ export function AuthBoundary({ children }: { children: ReactNode }) {
     setShowPassword(false); setSession(null); setGate("login_required"); setNotice("Password changed. Sign in again.");
   }
 
+  function retryConnection() {
+    statusRequest.current.invalidate();
+    setGateError(null);
+    setSession(null);
+    setGate("checking");
+    void loadStatus();
+  }
+
   if (gate === "checking" && !session) return <div className="auth-boot"><div className="mark">TL</div><div className="boot-line"><i /></div><p>Verifying operator session…</p></div>;
+  if (gateError && !session) return <AuthConnectionError message={gateError} onRetry={retryConnection} />;
   if (recoveryCodes) return <RecoveryCodes codes={recoveryCodes} saved={savedCodes} sessionConfirmed={Boolean(session)} onSaved={setSavedCodes} onContinue={() => setRecoveryCodes(null)} />;
   if (!session) return <AuthGateScreen gate={gate === "checking" ? "login_required" : gate} capabilityAvailable={Boolean(capability)} notice={notice} onBootstrap={bootstrap} onLogin={login} onRecover={recover} />;
 
-  return <div className="authenticated-shell"><div className="auth-session-bar"><div><strong>{session.display_name}</strong><span>@{session.username} · {session.roles.join(", ")}</span></div><div><button className="text-button" onClick={() => setShowPassword((value) => !value)}>Change password</button><button className="secondary" onClick={() => void logout()}>Sign out</button></div></div>{showPassword && <PasswordPanel onCancel={() => setShowPassword(false)} onSubmit={changePassword} />}{children}</div>;
+  return <div className="authenticated-shell"><div className="auth-session-bar"><div><strong>{session.display_name}</strong><span>@{session.username} · {session.roles.join(", ")}</span></div><div><button className="text-button" onClick={() => setShowPassword((value) => !value)}>Change password</button><button className="secondary" onClick={() => void logout()} disabled={logoutBusy}>{logoutBusy ? "Signing out…" : "Sign out"}</button></div></div>{logoutError && <div className="auth-session-error error-box" role="alert">{logoutError}</div>}{showPassword && <PasswordPanel onCancel={() => setShowPassword(false)} onSubmit={changePassword} />}{children}</div>;
+}
+
+function AuthConnectionError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <main className="auth-shell"><section className="auth-brand"><div className="mark">TL</div><p className="eyebrow">Townlight Station</p><h1>Station connection unavailable.</h1><p>Operator controls stay closed until the station service responds.</p></section><section className="auth-card"><p className="eyebrow">Connection check</p><h2>We could not reach the station.</h2><div className="error-box" role="alert">{message}</div><button className="primary wide" autoFocus onClick={onRetry}>Retry connection</button></section></main>;
 }
 
 function AuthGateScreen({ gate, capabilityAvailable, notice, onBootstrap, onLogin, onRecover }: { gate: AuthGate; capabilityAvailable: boolean; notice: string | null; onBootstrap: (username: string, displayName: string, password: string) => Promise<void>; onLogin: (username: string, password: string) => Promise<void>; onRecover: (username: string, code: string, password: string) => Promise<void> }) {

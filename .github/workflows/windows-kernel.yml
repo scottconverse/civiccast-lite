@@ -1,7 +1,7 @@
 name: Windows Rust kernel
 on:
   pull_request:
-    paths: ["crates/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "scripts/invoke-cargo.ps1", ".github/workflows/windows-kernel.yml"]
+    paths: ["crates/**", "bins/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "scripts/invoke-cargo.ps1", ".github/workflows/windows-kernel.yml"]
   workflow_dispatch:
     inputs:
       cargo_test_args:

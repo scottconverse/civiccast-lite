@@ -1,0 +1,43 @@
+name: Operator console
+
+on:
+  pull_request:
+    paths:
+      - "web/operator/**"
+      - "installer/build-installer.ps1"
+      - ".github/workflows/build-installers.yml"
+      - ".github/workflows/operator-console.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  operator:
+    name: Operator Node, build, and browser regression
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web/operator
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up pinned Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit
+      - name: Run Node tests
+        run: npm test
+      - name: Build production bundle
+        run: npm run build
+      - name: Run headless Microsoft Edge browser regression
+        run: npm run test:browser
