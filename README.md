@@ -1,6 +1,6 @@
 # CivicCast Lite
 
-CivicCast Lite is an open-source broadcast station for local government, community media, and independent producers. Run a council meeting live on one channel while a recorded video podcast plays on another. Each channel can feed a cable headend, one RTMP or RTMPS destination, and an independent viewer website.
+CivicCast Lite is an open-source broadcast station for local government, community media, and independent producers. [A Fork Commons project](https://forkcommons.org/public-media.html#shipping-now). Run a council meeting live on one channel while a recorded video podcast plays on another. Each channel can feed a cable headend, one RTMP or RTMPS destination, and an independent viewer website.
 
 > **Current prerelease:** [v0.1.0.17](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17), built from tag `v0.1.0.17` at `bf36fa8`.
 
