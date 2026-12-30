@@ -19,7 +19,6 @@ const MAX_AUDIT_ENTRIES: usize = 250;
 const MAX_ACTIVE_TOKENS: usize = 64;
 const MAX_RETAINED_INACTIVE_TOKENS: usize = 128;
 const INVALID_AUTH_LIMIT_PER_MINUTE: usize = 30;
-const AUDIT_FLUSH_INTERVAL_MS: i64 = 2_000;
 const TOKEN_PREFIX: &str = "ccl_agent_";
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -121,7 +120,6 @@ pub struct AgentAccessStore {
     ping_count: AtomicU64,
     last_ping_unix_ms: AtomicI64,
     audit_persist_failures: AtomicU64,
-    last_audit_flush_ms: AtomicI64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,15 +176,61 @@ impl AgentAccessStore {
                     serde_json::from_str::<PersistedAgentState>(&raw)
                         .map_err(|e| format!("corrupt agent access state: {e}"))
                 }) {
-                Ok(parsed) => parsed,
+                Ok(mut parsed) => {
+                    if !(1..=MAX_RATE_LIMIT_PER_MINUTE)
+                        .contains(&parsed.policy.rate_limit_per_minute)
+                    {
+                        eprintln!(
+                            "WARNING: invalid rate_limit_per_minute ({}) in '{}'; resetting to default {}.",
+                            parsed.policy.rate_limit_per_minute,
+                            state_path.display(),
+                            DEFAULT_RATE_LIMIT_PER_MINUTE
+                        );
+                        parsed.policy.rate_limit_per_minute = DEFAULT_RATE_LIMIT_PER_MINUTE;
+                    }
+                    parsed
+                }
                 Err(err) => {
-                    // Fail safe: never block stationd startup on a corrupt/schema-drifted
-                    // agent-access sidecar. Disable delegated access and warn loudly.
+                    // Fail safe for privacy & availability: quarantine corrupt sidecar for forensics,
+                    // never block stationd startup, and disable BOTH public and delegated access until
+                    // an operator explicitly resets policy.
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let backup_path = state_path.with_file_name(format!(
+                        "{}.corrupt.{stamp}",
+                        state_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("agent-access.json")
+                    ));
+                    if let Err(rename_err) = fs::rename(&state_path, &backup_path) {
+                        eprintln!(
+                            "WARNING: failed to quarantine corrupt agent access sidecar '{}' -> '{}': {rename_err}",
+                            state_path.display(),
+                            backup_path.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "WARNING: quarantined corrupt agent access sidecar to '{}'.",
+                            backup_path.display()
+                        );
+                    }
                     eprintln!(
-                        "WARNING: {err} at '{}'; falling back to safe defaults (delegated agent access disabled).",
+                        "WARNING: {err} at '{}'; falling back to safe closed defaults (public_agents_enabled=false, delegated_agents_enabled=false).",
                         state_path.display()
                     );
-                    PersistedAgentState::default()
+                    PersistedAgentState {
+                        policy: AgentAccessPolicy {
+                            public_agents_enabled: false,
+                            ai_training_allowed: false,
+                            delegated_agents_enabled: false,
+                            rate_limit_per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
+                        },
+                        tokens: Vec::new(),
+                        audit: Vec::new(),
+                    }
                 }
             }
         } else {
@@ -201,7 +245,6 @@ impl AgentAccessStore {
             ping_count: AtomicU64::new(0),
             last_ping_unix_ms: AtomicI64::new(0),
             audit_persist_failures: AtomicU64::new(0),
-            last_audit_flush_ms: AtomicI64::new(0),
         }))
     }
 
@@ -408,32 +451,30 @@ impl AgentAccessStore {
     }
 
     pub fn record_audit(&self, mut entry: AgentAuditEntry) {
-        let now_ms = entry.timestamp_unix_ms;
         entry.target = truncate_chars(&entry.target, 256);
         entry.outcome = truncate_chars(&entry.outcome, 64);
+        // Hold the state mutex across persist_state so an older audit snapshot can never race
+        // past and overwrite a newer token revocation or policy change (and zero calls are lost
+        // on restart; high-volume pings are excluded from this path).
         let mut guard = self.inner.lock().expect("agent access mutex poisoned");
-        guard.audit.push(entry);
-        if guard.audit.len() > MAX_AUDIT_ENTRIES {
-            let drain = guard.audit.len() - MAX_AUDIT_ENTRIES;
-            guard.audit.drain(0..drain);
+        let mut next_state = guard.clone();
+        next_state.audit.push(entry);
+        if next_state.audit.len() > MAX_AUDIT_ENTRIES {
+            let drain = next_state.audit.len() - MAX_AUDIT_ENTRIES;
+            next_state.audit.drain(0..drain);
         }
-        let last_flush = self.last_audit_flush_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last_flush) >= AUDIT_FLUSH_INTERVAL_MS || last_flush == 0 {
-            let snapshot = guard.clone();
-            drop(guard);
-            if let Err(err) = persist_state(&self.state_path, &snapshot) {
-                self.audit_persist_failures.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "WARNING: failed to persist agent audit log to '{}': {err}",
-                    self.state_path.display()
-                );
-            } else {
-                self.last_audit_flush_ms.store(now_ms, Ordering::Relaxed);
-            }
+        if let Err(err) = persist_state(&self.state_path, &next_state) {
+            self.audit_persist_failures.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "WARNING: failed to persist agent audit log to '{}': {err}",
+                self.state_path.display()
+            );
+        } else {
+            *guard = next_state;
         }
     }
 
-    fn check_invalid_auth_throttle(&self, now_ms: i64) -> Option<u64> {
+    fn record_invalid_auth_and_check_throttle(&self, now_ms: i64) -> Option<u64> {
         let mut q = self
             .invalid_auth_window
             .lock()
@@ -447,19 +488,26 @@ impl AgentAccessStore {
             let remaining_ms = oldest.saturating_add(60_000).saturating_sub(now_ms);
             return Some(((remaining_ms + 999) / 1_000).clamp(1, 60) as u64);
         }
+        q.push_back(now_ms);
         None
     }
 
-    fn note_invalid_auth_attempt(&self, now_ms: i64) {
-        let mut q = self
-            .invalid_auth_window
-            .lock()
-            .expect("invalid auth window mutex poisoned");
-        let cutoff = now_ms.saturating_sub(60_000);
-        while q.front().is_some_and(|&ts| ts <= cutoff) {
-            q.pop_front();
+    fn invalid_auth_failure(&self, now_ms: i64, code: &'static str, message: &'static str) -> BearerAuthFailure {
+        if let Some(retry_after) = self.record_invalid_auth_and_check_throttle(now_ms) {
+            BearerAuthFailure {
+                status: 429,
+                code: "agent_auth_rate_limited",
+                message: "Too many failed agent authentication attempts; retry later.",
+                retry_after_secs: Some(retry_after),
+            }
+        } else {
+            BearerAuthFailure {
+                status: 401,
+                code,
+                message,
+                retry_after_secs: None,
+            }
         }
-        q.push_back(now_ms);
     }
 
     pub fn authenticate_bearer(
@@ -477,17 +525,9 @@ impl AgentAccessStore {
             });
         }
 
-        if let Some(retry_after) = self.check_invalid_auth_throttle(now_ms) {
-            return Err(BearerAuthFailure {
-                status: 429,
-                code: "agent_auth_rate_limited",
-                message: "Too many failed agent authentication attempts; retry later.",
-                retry_after_secs: Some(retry_after),
-            });
-        }
-
+        // Missing header does NOT burn the invalid-token throttle, and valid tokens are never
+        // locked out by someone else's failed Bearer attempts.
         let Some(raw) = auth_header.map(str::trim) else {
-            self.note_invalid_auth_attempt(now_ms);
             return Err(BearerAuthFailure {
                 status: 401,
                 code: "agent_token_required",
@@ -502,40 +542,32 @@ impl AgentAccessStore {
         {
             raw[7..].trim()
         } else {
-            self.note_invalid_auth_attempt(now_ms);
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Authorization header must use Bearer <agent-token>.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Authorization header must use Bearer <agent-token>.",
+            ));
         };
         let Some(rest) = token.strip_prefix(TOKEN_PREFIX) else {
-            self.note_invalid_auth_attempt(now_ms);
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Invalid agent token format.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Invalid agent token format.",
+            ));
         };
         let Some((token_id, secret)) = rest.split_once('.') else {
-            self.note_invalid_auth_attempt(now_ms);
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Invalid agent token format.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Invalid agent token format.",
+            ));
         };
         if token_id.is_empty() || secret.is_empty() {
-            self.note_invalid_auth_attempt(now_ms);
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Invalid agent token format.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Invalid agent token format.",
+            ));
         }
 
         let candidate_hash = sha256_hex(secret.as_bytes());
@@ -549,25 +581,20 @@ impl AgentAccessStore {
         };
 
         let Some(stored) = matched else {
-            self.note_invalid_auth_attempt(now_ms);
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Unknown or invalid agent token.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Unknown or invalid agent token.",
+            ));
         };
         if !constant_time_eq(stored.secret_sha256.as_bytes(), candidate_hash.as_bytes()) {
-            self.note_invalid_auth_attempt(now_ms);
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Unknown or invalid agent token.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Unknown or invalid agent token.",
+            ));
         }
         if stored.revoked_at_unix_ms.is_some() {
-            self.note_invalid_auth_attempt(now_ms);
             return Err(BearerAuthFailure {
                 status: 401,
                 code: "agent_token_revoked",
@@ -579,7 +606,6 @@ impl AgentAccessStore {
             .expires_at_unix_ms
             .is_some_and(|exp| now_ms >= exp)
         {
-            self.note_invalid_auth_attempt(now_ms);
             return Err(BearerAuthFailure {
                 status: 401,
                 code: "agent_token_expired",
@@ -700,24 +726,31 @@ fn replace_state_file(source: &Path, destination: &Path) -> std::io::Result<()> 
 }
 
 fn prune_inactive_tokens(tokens: &mut Vec<StoredAgentToken>, now_ms: i64) {
-    let mut inactive_count = tokens
+    let mut inactive: Vec<(usize, i64)> = tokens
         .iter()
-        .filter(|t| {
-            t.revoked_at_unix_ms.is_some() || t.expires_at_unix_ms.is_some_and(|exp| now_ms >= exp)
+        .enumerate()
+        .filter_map(|(idx, t)| {
+            let is_inactive = t.revoked_at_unix_ms.is_some()
+                || t.expires_at_unix_ms.is_some_and(|exp| now_ms >= exp);
+            is_inactive.then(|| (idx, t.revoked_at_unix_ms.or(t.expires_at_unix_ms).unwrap_or(0)))
         })
-        .count();
-    if inactive_count <= MAX_RETAINED_INACTIVE_TOKENS {
+        .collect();
+    if inactive.len() <= MAX_RETAINED_INACTIVE_TOKENS {
         return;
     }
-    tokens.retain(|t| {
-        let inactive =
-            t.revoked_at_unix_ms.is_some() || t.expires_at_unix_ms.is_some_and(|exp| now_ms >= exp);
-        if inactive && inactive_count > MAX_RETAINED_INACTIVE_TOKENS {
-            inactive_count -= 1;
-            false
-        } else {
-            true
-        }
+    // Evict oldest-inactive tokens first rather than oldest-created.
+    inactive.sort_by_key(|&(_, ts)| ts);
+    let drop_count = inactive.len() - MAX_RETAINED_INACTIVE_TOKENS;
+    let drop_indices: BTreeSet<usize> = inactive
+        .into_iter()
+        .take(drop_count)
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut idx = 0usize;
+    tokens.retain(|_| {
+        let keep = !drop_indices.contains(&idx);
+        idx += 1;
+        keep
     });
 }
 
@@ -795,7 +828,7 @@ pub fn render_llms_txt() -> String {
         "",
         "## Delegated Agent Access (Operator-Controlled)",
         "- MCP JSON-RPC endpoint: `POST /api/v1/agent/mcp` (requires scoped `Authorization: Bearer ccl_agent_...` token and operator opt-in).",
-        "- Operator controls: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `/api/v1/agent/audit` (SetupAdmin session; CSRF on writes; API-only — operator console UI pending).",
+        "- Operator controls: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, `/api/v1/agent/audit` (SetupAdmin session; CSRF on writes; API-only — operator console UI pending).",
         "",
     ]
     .join("\n")

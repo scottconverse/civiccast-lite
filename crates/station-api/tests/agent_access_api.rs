@@ -390,6 +390,24 @@ fn corrupt_and_missing_field_sidecar_fails_safe_and_boots() {
         let (m_code, _, m_body) = send_http(address, &req);
         assert_eq!(m_code, 403, "expected delegated MCP disabled after bad sidecar: {m_body}");
 
+        // Verify corrupt JSON quarantined to .corrupt.* and public_agents_enabled failed closed to false.
+        if payload == "{not valid json" {
+            let dir = sidecar.parent().unwrap();
+            let prefix = format!("{}.corrupt.", sidecar.file_name().unwrap().to_str().unwrap());
+            let has_backup = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(&prefix));
+            assert!(has_backup, "expected corrupt sidecar quarantine backup");
+        }
+        let (rc, _, rb) = send_http(
+            address,
+            format!("GET /robots.txt HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(rc, 200);
+        assert!(rb.contains("search=no, ai-input=no"), "expected fail-closed robots.txt: {rb}");
+
         stop.store(true, Ordering::Release);
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&sidecar);
@@ -507,6 +525,10 @@ fn ping_flood_never_evicts_audit_entries_and_invalid_auth_throttles() {
     assert!(got_429, "expected invalid Bearer throttle to return 429");
     assert!(has_retry_after, "expected Retry-After header on 429");
 
+    // Valid Bearer token must STILL succeed (never locked out by someone else's failed tries).
+    let (good_code, _, good_body) = call_with(&bearer, json!({"jsonrpc": "2.0", "id": 10, "method": "ping"}));
+    assert_eq!(good_code, 200, "valid token was locked out by invalid-auth throttle: {good_body}");
+
     // Missing CSRF header on PUT /api/v1/agent/policy must return 403.
     let mut no_csrf = format!(
         "PUT /api/v1/agent/policy HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nSec-Fetch-Site: same-origin\r\nCookie: {session}; {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -517,7 +539,25 @@ fn ping_flood_never_evicts_audit_entries_and_invalid_auth_throttles() {
     let (nc_code, _, _) = send_http(address, &no_csrf);
     assert_eq!(nc_code, 403);
 
+    // Restart server against same db/sidecar and verify all 3 tool-read audit entries persisted immediately!
     stop.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(150));
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address2 = listener2.local_addr().unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_srv = Arc::clone(&stop2);
+    let db2 = db.clone();
+    thread::spawn(move || {
+        let _ = serve_until(listener2, db2, stop2_srv);
+    });
+    // Check persisted JSON sidecar directly for all 3 tool entries (zero loss on restart).
+    let sidecar_text = std::fs::read_to_string(format!("{}.agent-access.json", db.display())).unwrap();
+    assert!(sidecar_text.contains("mcp:tool:list_channels"));
+    assert!(sidecar_text.contains("mcp:tool:station_profile"));
+    assert!(sidecar_text.contains("mcp:tool:public_catalog"));
+    stop2.store(true, Ordering::Release);
+    let _ = address2;
+
     let _ = std::fs::remove_file(&db);
     let _ = std::fs::remove_file(format!("{}.agent-access.json", db.display()));
 }

@@ -21,7 +21,7 @@ CivicCast Lite schedules recorded shows and takes meetings live from one local o
 - Runtime overview: `/llms.txt`
 - Read-only public OpenAPI schema: `/api/v1/public/openapi.json`
 - Public OTT catalog: `/api/v1/ott/catalog`
-- Operator controls (`SetupAdmin` session; CSRF on writes; API-only — operator console UI pending): `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `/api/v1/agent/audit`
+- Operator controls (`SetupAdmin` session; CSRF on writes; API-only — operator console UI pending): `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, `/api/v1/agent/audit`
 - Scoped Bearer MCP (default disabled `403`): `POST /api/v1/agent/mcp`
 
 ## Pages

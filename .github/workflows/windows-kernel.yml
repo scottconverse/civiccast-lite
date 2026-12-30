@@ -14,6 +14,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  agent-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Verify Agent-Ready install-manifest.json against pinned forkcommons/.github
+        run: |
+          rm -rf "$RUNNER_TEMP/fc-agent-check"
+          git clone --no-checkout https://github.com/forkcommons/.github.git "$RUNNER_TEMP/fc-agent-check"
+          git -C "$RUNNER_TEMP/fc-agent-check" fetch --depth 1 origin 91c88194798c178002aad3373648442476e8cb09
+          git -C "$RUNNER_TEMP/fc-agent-check" checkout 91c88194798c178002aad3373648442476e8cb09
+          python "$RUNNER_TEMP/fc-agent-check/tools/forkcommons-agent-check/agent_check.py" verify-manifest install-manifest.json
   kernel:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -93,6 +108,10 @@ jobs:
           $changed = @(git diff --name-only HEAD^1 HEAD)
           if ($LASTEXITCODE -ne 0) { throw 'Could not determine affected test files.' }
           $behavior = @($changed | Where-Object { $_ -match '^(crates/|bins/|Cargo\.|\.cargo/|scripts/)' })
+          if ($behavior.Count -eq 0) {
+            Write-Host 'No Rust/build-script changes detected; skipping Cargo test suite.'
+            exit 0
+          }
           $testFiles = @($behavior | Where-Object { $_ -match '^crates/[^/]+/tests/[^/]+\.rs$' })
           if ($testFiles.Count -gt 0 -and $testFiles.Count -eq $behavior.Count) {
             foreach ($file in $testFiles) {
@@ -108,16 +127,6 @@ jobs:
             ./scripts/invoke-cargo.ps1 test --workspace --locked --no-fail-fast
             exit $LASTEXITCODE
           }
-      - name: Verify Agent-Ready install-manifest.json against pinned forkcommons/.github
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'fc-agent-check'
-          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-          git clone --no-checkout https://github.com/forkcommons/.github.git $dir
-          git -C $dir fetch --depth 1 origin 871215375682d2168e0e3a398317b8962a9b325f
-          git -C $dir checkout 871215375682d2168e0e3a398317b8962a9b325f
-          python "$dir/tools/forkcommons-agent-check/agent_check.py" verify-manifest install-manifest.json
-          if ($LASTEXITCODE -ne 0) { throw "Agent-Ready manifest verification failed ($LASTEXITCODE)" }
       - name: Preserve native dependency setup log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
