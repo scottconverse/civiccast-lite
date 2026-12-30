@@ -2,6 +2,18 @@
 
 Only entries under a versioned release heading describe published releases. `main` work stays under an unreleased candidate heading until the release is built, verified, signed where required, and published.
 
+## [Unreleased]
+
+### Added
+
+- ForkCommons Agent-Ready Standard **Level 3 backend** in `station-api`: public `/robots.txt` (dynamic `Content-Signal`), `/llms.txt`, and `/api/v1/public/openapi.json`; `SetupAdmin` session operator routes (unsafe writes also require CSRF: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `/api/v1/agent/audit`); and scoped Bearer `POST /api/v1/agent/mcp` (default disabled, rate-limited, sanitized `station_box_profile` and `list_channels` summaries, atomic file replace via `MoveFileExW` on Windows / rename + dir sync on Unix, zero audit disk writes on rejected calls).
+- Integration test `crates/station-api/tests/agent_access_api.rs` and root `install-manifest.json` aligned with the published `v0.1.0.17` Windows, macOS, and Ubuntu installers.
+
+### Fixed
+
+- Added `"Allow"` to `ALLOWED_RESPONSE_HEADERS` and `405 => "Method Not Allowed"` in `write_response`; guarded `Authorization` prefix matching against UTF-8 char-boundary panics; bounded persisted audit target/outcome lengths; updated 3 `#[cfg(test)]` callers in `station-api`.
+- Updated `docs/USER-MANUAL.md` (fixed stale `0.1.0.16` package filenames to `0.1.0.17`, added non-technical, technical, and architecture Mermaid coverage), `docs/architecture/overview.md` (updated baseline to `v0.1.0.17` and added agent/MCP trust-boundary diagram), `docs/API.md`, `README.md`, and `docs/index.html`.
+
 ## [v0.1.0.17](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17)
 
 Published as a prerelease from `bf36fa8`. The December 19, 2026 audit used `e05c804` as its baseline.

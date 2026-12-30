@@ -1,6 +1,6 @@
 # CivicCast Lite architecture
 
-This guide describes the CivicCast Lite v0.1.0.16 prerelease from source commit `f4d94ea61f9ccf6670fe2f900b02b6303f862298`. The station service manages programming and supervises each channel. Channel workers keep picture and sound moving and feed the configured outputs. See the [user manual](../USER-MANUAL.md) for installation and operation.
+This guide describes the CivicCast Lite v0.1.0.17 prerelease from source commit `bf36fa881e2118d7f891fcf65aab8d92d5cf09be`, plus the post-`v0.1.0.17` `main` Agent-Ready discovery and delegated MCP boundary described below. The station service manages programming and supervises each channel. Channel workers keep picture and sound moving and feed the configured outputs. See the [user manual](../USER-MANUAL.md) for installation and operation.
 
 ## Runtime topology
 
@@ -47,12 +47,27 @@ flowchart LR
 | Boundary | Data | Trust rule |
 |---|---|---|
 | Admin loopback | Operator API, configuration, schedule, durable state | Authenticated loopback admin only. `stationd` is sole SQLite writer. The operator UI stays on loopback. |
+| Agent discovery & MCP (`main`) | `/robots.txt`, `/llms.txt`, `/api/v1/public/openapi.json`, `POST /api/v1/agent/mcp`, `<db>.agent-access.json` | Public discovery is read-only. Operator policy/token/audit endpoints require `SetupAdmin` session; unsafe writes also require CSRF. MCP defaults OFF, uses constant-time hashed Bearer tokens isolated from cookies, enforces per-token rate limits, and returns sanitized summaries. |
 | Worker local | Versioned commands and events, GStreamer graph, per-channel as-run journal | Platform-protected local transport. Workers own journals and graphs. Workers make no direct SQLite writes. |
 | Managed media | Content-addressed media | Immutable after store. Station storage owns persistence. Workers read only. |
 | Public viewer | Rolling HLS playlists and `.ts` segments | Independent static HTTPS site with embedded `hls.js` recovery. No `stationd` or admin access. Only the generated viewer tree is exposed. |
 | Secrets | Stream-key URLs | Windows uses machine DPAPI. macOS uses a protected credential file. Ubuntu loads the protected credential through systemd. Both Unix platforms use AES-GCM. |
 
 Cable output uses configured MPEG-TS over UDP or SRT. A bounded nonblocking handoff feeds an optional RTMP or RTMPS publisher. The portal branch writes rolling HLS playlists and `.ts` segments. A separate static HTTPS viewer site serves those artifacts.
+
+## Agent discovery and delegated MCP boundary (post-v0.1.0.17 `main`)
+
+The diagram below shows how unauthenticated public discovery, operator-only agent policy/token controls, and scoped Bearer MCP requests stay isolated from each other and from channel-worker/credential internals:
+
+```mermaid
+flowchart LR
+  Public["Public Agent / Harness"] -->|"GET /robots.txt, /llms.txt, /api/v1/public/openapi.json, /api/v1/ott/catalog"| PubRoutes["Read-Only Discovery"]
+  Admin["SetupAdmin Console"] -->|"Session (CSRF on unsafe writes) + Same-Origin"| AgentAdmin["/api/v1/agent/policy, /tokens, /audit"]
+  Bearer["Delegated Agent"] -->|"POST /api/v1/agent/mcp (Bearer ccl_agent_...)"| Gate["Kill Switch + Constant-Time Hash + Rate Limit"]
+  AgentAdmin --> Store[("agent-access.json (atomic file replace)")]
+  Gate --> Store
+  Gate -->|"read / schedule_read scopes"| Safe["Sanitized projections<br/>(list_channels & station_box_profile)"]
+```
 
 ## On-air signal flow
 
@@ -175,9 +190,9 @@ flowchart TD
 
 ## Testing and limits
 
-Release verification covered the final Windows installer signature, installation and startup with the original macOS package, and Ubuntu installation and startup in WSL. The current Mac download passed Developer ID signature, notarization, and Gatekeeper checks. The journal compatibility correction was verified on Windows and Ubuntu. Short real-footage checks on Halo covered preceding playout fixes. The planned Windows and macOS endurance soaks were canceled.
+Release verification for `v0.1.0.16` covered the final Windows installer signature, installation and startup with the original macOS package, and Ubuntu installation and startup in WSL. The `v0.1.0.16` Mac download passed Developer ID signature, notarization, and Gatekeeper checks. The journal compatibility correction was verified on Windows and Ubuntu. Short real-footage checks on Halo covered preceding playout fixes. The planned Windows and macOS endurance soaks were canceled.
 
-The Windows workspace suite reported 1,255 passes, five failures, and two ignored tests. Three failure patterns had been seen before this candidate. Two storage fixtures failed on SQLite constraints. [Release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16)
+The `v0.1.0.16` Windows workspace suite reported 1,255 passes, five failures, and two ignored tests (three prior failure patterns and two SQLite constraint fixtures). The `v0.1.0.17` prerelease changelog lists changes addressing Windows CI startup and those five reported failures; see the [v0.1.0.17 release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17) and [v0.1.0.16 release notes](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.16).
 
 Earlier checks used tiers of 3, 6, and 9 channels. Capacity depends on the host, source media, encoder, and active outputs. [README](../../README.md)
 

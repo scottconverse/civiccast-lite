@@ -1,3 +1,4 @@
+mod agent_access;
 pub mod auth;
 mod machine_inventory;
 mod youtube_uploads;
@@ -1918,6 +1919,7 @@ impl ApiResponse {
         value: impl Into<String>,
     ) -> Result<Self, String> {
         const ALLOWED_RESPONSE_HEADERS: &[&str] = &[
+            "Allow",
             "Cache-Control",
             "Content-Security-Policy",
             "Pragma",
@@ -1958,6 +1960,7 @@ pub struct Api {
     orchestration_health: Arc<OrchestrationHealth>,
     source_evidence_authority: Arc<StationSourceEvidenceAuthority>,
     public_catalog_cursor_authority: Arc<PublicCatalogCursorAuthority>,
+    agent_access: Arc<agent_access::AgentAccessStore>,
     #[cfg(test)]
     commissioning_after_channel_read_hook: Option<CommissioningAfterChannelReadHook>,
     #[cfg(test)]
@@ -2006,6 +2009,7 @@ impl Api {
         orchestration_health: Arc<OrchestrationHealth>,
     ) -> Result<Self, String> {
         StationStore::open(database_path.as_ref())?.begin_public_catalog_boot_epoch()?;
+        let agent_access = agent_access::AgentAccessStore::open_for_database(database_path.as_ref())?;
         Self::open_with_application_directory_and_cache(
             database_path,
             application_directory,
@@ -2013,6 +2017,7 @@ impl Api {
             orchestration_health,
             new_source_evidence_authority()?,
             new_public_catalog_cursor_authority()?,
+            agent_access,
         )
     }
 
@@ -2023,6 +2028,7 @@ impl Api {
         orchestration_health: Arc<OrchestrationHealth>,
         source_evidence_authority: Arc<StationSourceEvidenceAuthority>,
         public_catalog_cursor_authority: Arc<PublicCatalogCursorAuthority>,
+        agent_access: Arc<agent_access::AgentAccessStore>,
     ) -> Result<Self, String> {
         let database_path = database_path.as_ref().to_path_buf();
         Ok(Self {
@@ -2034,6 +2040,7 @@ impl Api {
             orchestration_health,
             source_evidence_authority,
             public_catalog_cursor_authority,
+            agent_access,
             #[cfg(test)]
             commissioning_after_channel_read_hook: None,
             #[cfg(test)]
@@ -2049,6 +2056,7 @@ impl Api {
     ) -> Result<Self, String> {
         let database_path = database_path.as_ref().to_path_buf();
         StationStore::open(&database_path)?.begin_public_catalog_boot_epoch()?;
+        let agent_access = agent_access::AgentAccessStore::open_for_database(&database_path)?;
         Ok(Self {
             storage: StationStore::open(&database_path)?,
             database_path,
@@ -2058,6 +2066,7 @@ impl Api {
             orchestration_health: OrchestrationHealth::ready_without_supervisor(),
             source_evidence_authority: new_source_evidence_authority()?,
             public_catalog_cursor_authority: new_public_catalog_cursor_authority()?,
+            agent_access,
             #[cfg(test)]
             commissioning_after_channel_read_hook: None,
             #[cfg(test)]
@@ -14552,6 +14561,7 @@ pub fn serve_until_with_application_directory_and_health_and_source_evidence_aut
     let public_catalog_cursor_authority = new_public_catalog_cursor_authority()?;
     StationStore::open(&database_path)?.begin_public_catalog_boot_epoch()?;
     let station_box_cache = Arc::new(Mutex::new(None));
+    let agent_access = agent_access::AgentAccessStore::open_for_database(&database_path)?;
     Api::open_with_application_directory_and_cache(
         &database_path,
         &application_directory,
@@ -14559,6 +14569,7 @@ pub fn serve_until_with_application_directory_and_health_and_source_evidence_aut
         Arc::clone(&orchestration_health),
         Arc::clone(&source_evidence_authority),
         Arc::clone(&public_catalog_cursor_authority),
+        Arc::clone(&agent_access),
     )?;
     let active_requests = Arc::new(AtomicUsize::new(0));
     listener
@@ -14603,6 +14614,7 @@ pub fn serve_until_with_application_directory_and_health_and_source_evidence_aut
                 let request_source_evidence_authority = Arc::clone(&source_evidence_authority);
                 let request_public_catalog_cursor_authority =
                     Arc::clone(&public_catalog_cursor_authority);
+                let request_agent_access = Arc::clone(&agent_access);
                 let request_count = Arc::clone(&active_requests);
                 let request_auth_runtime = Arc::clone(&auth_runtime);
                 std::thread::spawn(move || {
@@ -14614,6 +14626,7 @@ pub fn serve_until_with_application_directory_and_health_and_source_evidence_aut
                         request_orchestration_health,
                         request_source_evidence_authority,
                         request_public_catalog_cursor_authority,
+                        request_agent_access,
                     )
                     .and_then(|api| serve_stream(&mut stream, &api, &request_auth_runtime));
                     if let Err(error) = result {
@@ -14666,6 +14679,7 @@ fn write_response(stream: &mut TcpStream, response: ApiResponse) -> Result<(), S
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
@@ -14991,6 +15005,7 @@ fn parse_http_request(request: &[u8]) -> Result<HttpRequest<'_>, ApiResponse> {
     }
     parsed.unique_header("origin")?;
     parsed.unique_header("cookie")?;
+    parsed.unique_header("authorization")?;
     parsed.unique_header("x-townlight-csrf")?;
     parsed.unique_header("sec-fetch-site")?;
     let content_length = match parsed.unique_header("content-length")? {
@@ -15043,8 +15058,9 @@ fn dispatch_parsed_http(
     };
     debug_assert_eq!(host, runtime.expected_host());
     let unsafe_request = !matches!(request.method, "GET" | "HEAD" | "OPTIONS");
-    let public_ott_request = is_public_ott_endpoint(request.method, request.path);
-    if unsafe_request && !public_ott_request {
+    let optional_origin_public_or_agent = is_public_ott_endpoint(request.method, request.path)
+        || is_agent_mcp_endpoint(request.method, request.path);
+    if unsafe_request && !optional_origin_public_or_agent {
         let origin = match request.unique_header("origin") {
             Ok(origin) => origin,
             Err(response) => return response,
@@ -15068,7 +15084,7 @@ fn dispatch_parsed_http(
             );
         }
     }
-    if unsafe_request && public_ott_request {
+    if unsafe_request && optional_origin_public_or_agent {
         let origin = match request.unique_header("origin") {
             Ok(origin) => origin,
             Err(response) => return response,
@@ -15079,7 +15095,7 @@ fn dispatch_parsed_http(
             return error_response(
                 403,
                 "cross_origin_denied",
-                "OTT requests with a browser Origin must use this station's exact Origin.",
+                "Browser requests with an Origin must use this station's exact Origin.",
             );
         }
         let fetch_site = match request.unique_header("sec-fetch-site") {
@@ -15092,7 +15108,7 @@ fn dispatch_parsed_http(
             return error_response(
                 403,
                 "cross_site_denied",
-                "OTT requests with browser Fetch Metadata must be same-origin.",
+                "Browser requests with Fetch Metadata must be same-origin.",
             );
         }
     }
@@ -15116,6 +15132,40 @@ fn dispatch_parsed_http(
         }
         ("GET", "/operator.js" | "/operator.css" | "/health") => {
             return api.route(request.method, request.path, None, None);
+        }
+        ("GET", "/robots.txt") => {
+            let policy = api.agent_access.policy();
+            return dynamic_response(
+                200,
+                "text/plain; charset=utf-8",
+                agent_access::render_robots_txt(&policy).into_bytes(),
+            );
+        }
+        ("GET", "/llms.txt") => {
+            return dynamic_response(
+                200,
+                "text/plain; charset=utf-8",
+                agent_access::render_llms_txt().into_bytes(),
+            );
+        }
+        ("GET", "/api/v1/public/openapi.json") => {
+            return json_response(200, agent_access::render_public_openapi());
+        }
+        ("POST", "/api/v1/agent/mcp") => {
+            let auth_header = match request.unique_header("authorization") {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            return agent_access::handle_mcp_request(api, auth_header, body, now);
+        }
+        (_, "/api/v1/agent/mcp") => {
+            return error_response(
+                405,
+                "method_not_allowed",
+                "MCP endpoint supports only POST.",
+            )
+            .with_header("Allow", "POST")
+            .unwrap_or_else(|message| error_response(500, "response_error", &message));
         }
         // OTT catalog/session/beacon endpoints are deliberately public: the
         // session body carries a bounded client capability declaration, while
@@ -15283,6 +15333,156 @@ fn dispatch_parsed_http(
         }
         ("POST", "/api/v1/youtube-uploads/connection/start") => {
             youtube_uploads::start(api, body, &authority)
+        }
+        ("GET", "/api/v1/agent/policy") => {
+            if !authority.account.enabled()
+                || !authority
+                    .account
+                    .roles()
+                    .contains(&station_auth::OperatorRole::SetupAdmin)
+            {
+                return error_response(
+                    403,
+                    "insufficient_role",
+                    "SetupAdmin role is required to view agent access policy.",
+                );
+            }
+            json_response(
+                200,
+                serde_json::to_vec(&api.agent_access.policy())
+                    .expect("serializing agent access policy cannot fail"),
+            )
+        }
+        ("PUT", "/api/v1/agent/policy") => {
+            if !authority.account.enabled()
+                || !authority
+                    .account
+                    .roles()
+                    .contains(&station_auth::OperatorRole::SetupAdmin)
+            {
+                return error_response(
+                    403,
+                    "insufficient_role",
+                    "SetupAdmin role is required to update agent access policy.",
+                );
+            }
+            let Some(command) = parse_body::<agent_access::UpdatePolicyRequest>(body) else {
+                return error_response(400, "invalid_json", "A valid policy update JSON object is required.");
+            };
+            match api.agent_access.update_policy(command) {
+                Ok(updated) => json_response(
+                    200,
+                    serde_json::to_vec(&updated).expect("serializing agent access policy cannot fail"),
+                ),
+                Err(agent_access::AgentStoreError::Validation(message)) => {
+                    error_response(422, "validation_failed", &message)
+                }
+                Err(agent_access::AgentStoreError::Storage(message)) => {
+                    error_response(500, "storage_error", &message)
+                }
+            }
+        }
+        ("GET", "/api/v1/agent/tokens") => {
+            if !authority.account.enabled()
+                || !authority
+                    .account
+                    .roles()
+                    .contains(&station_auth::OperatorRole::SetupAdmin)
+            {
+                return error_response(
+                    403,
+                    "insufficient_role",
+                    "SetupAdmin role is required to list agent tokens.",
+                );
+            }
+            json_response(
+                200,
+                serde_json::to_vec(&serde_json::json!({ "tokens": api.agent_access.list_tokens() }))
+                    .expect("serializing agent tokens cannot fail"),
+            )
+        }
+        ("POST", "/api/v1/agent/tokens") => {
+            if !authority.account.enabled()
+                || !authority
+                    .account
+                    .roles()
+                    .contains(&station_auth::OperatorRole::SetupAdmin)
+            {
+                return error_response(
+                    403,
+                    "insufficient_role",
+                    "SetupAdmin role is required to mint agent tokens.",
+                );
+            }
+            let Some(command) = parse_body::<agent_access::CreateTokenRequest>(body) else {
+                return error_response(400, "invalid_json", "A valid token creation JSON object is required.");
+            };
+            match api.agent_access.create_token(
+                command,
+                authority.account.account_id().as_str(),
+                now,
+            ) {
+                Ok((summary, bearer_token)) => json_response(
+                    201,
+                    serde_json::to_vec(&serde_json::json!({
+                        "token": summary,
+                        "bearer_token": bearer_token,
+                    }))
+                    .expect("serializing created agent token cannot fail"),
+                ),
+                Err(agent_access::AgentStoreError::Validation(message)) => {
+                    error_response(422, "validation_failed", &message)
+                }
+                Err(agent_access::AgentStoreError::Storage(message)) => {
+                    error_response(500, "storage_error", &message)
+                }
+            }
+        }
+        ("DELETE", path) if path.starts_with("/api/v1/agent/tokens/") => {
+            if !authority.account.enabled()
+                || !authority
+                    .account
+                    .roles()
+                    .contains(&station_auth::OperatorRole::SetupAdmin)
+            {
+                return error_response(
+                    403,
+                    "insufficient_role",
+                    "SetupAdmin role is required to revoke agent tokens.",
+                );
+            }
+            let token_id = path.strip_prefix("/api/v1/agent/tokens/").unwrap_or("");
+            if token_id.is_empty() || token_id.contains('/') {
+                return error_response(400, "invalid_token_id", "A valid token ID is required.");
+            }
+            match api.agent_access.revoke_token(token_id, now) {
+                Ok(Some(summary)) => json_response(
+                    200,
+                    serde_json::to_vec(&serde_json::json!({ "token": summary }))
+                        .expect("serializing revoked agent token cannot fail"),
+                ),
+                Ok(None) => error_response(404, "not_found", "Agent token not found."),
+                Err(message) => error_response(500, "storage_error", &message),
+            }
+        }
+        ("GET", "/api/v1/agent/audit") => {
+            if !authority.account.enabled()
+                || !authority
+                    .account
+                    .roles()
+                    .contains(&station_auth::OperatorRole::SetupAdmin)
+            {
+                return error_response(
+                    403,
+                    "insufficient_role",
+                    "SetupAdmin role is required to view agent audit entries.",
+                );
+            }
+            json_response(
+                200,
+                serde_json::to_vec(&serde_json::json!({ "entries": api.agent_access.list_audit() }))
+                    .expect("serializing agent audit log cannot fail"),
+            )
         }
         _ => api.handle_authenticated(request.method, request.path, body, &authority.account),
     }
@@ -15596,6 +15796,10 @@ fn is_public_ott_endpoint(method: &str, path: &str) -> bool {
             | ("POST", "/api/v1/ott/sessions")
             | ("POST", "/api/v1/ott/beacons")
     )
+}
+
+fn is_agent_mcp_endpoint(method: &str, path: &str) -> bool {
+    method == "POST" && path == "/api/v1/agent/mcp"
 }
 
 fn ott_session_error(error: &OttAuthorityError) -> ApiResponse {
@@ -21040,6 +21244,7 @@ mod tests {
             OrchestrationHealth::ready_without_supervisor(),
             Arc::clone(&api.source_evidence_authority),
             Arc::clone(&api.public_catalog_cursor_authority),
+            Arc::clone(&api.agent_access),
         )
         .unwrap();
         assert_eq!(
@@ -21059,6 +21264,7 @@ mod tests {
             OrchestrationHealth::ready_without_supervisor(),
             Arc::clone(&api.source_evidence_authority),
             new_public_catalog_cursor_authority().unwrap(),
+            Arc::clone(&api.agent_access),
         )
         .unwrap();
         assert_eq!(
@@ -23409,6 +23615,7 @@ mod tests {
             OrchestrationHealth::ready_without_supervisor(),
             authority,
             new_public_catalog_cursor_authority().unwrap(),
+            agent_access::AgentAccessStore::open_for_database(database).unwrap(),
         )
         .unwrap()
     }
