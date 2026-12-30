@@ -8,12 +8,25 @@ CivicCast Lite schedules recorded shows and takes meetings live from one local o
 
 - Price: free
 - License: Apache-2.0
-- Current release: v0.1.0.17 (prerelease, which means it is not a final release)
+- Current release: v0.1.0.17 (prerelease; `agent_readiness_level: 1`, with Level 3 backend endpoints unreleased on `main` as `unreleased_main_level: 3`)
 - Windows x64, macOS Apple silicon, and Ubuntu 26.04 amd64
 - [Download v0.1.0.17](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17)
+- [Install manifest (JSON)](https://github.com/scottconverse/civiccast-lite/blob/main/install-manifest.json)
+- [ForkCommons Agent-Ready Standard](https://github.com/forkcommons/.github/blob/main/docs/AGENT-READY-STANDARD.md)
+
+## Agent-Ready Runtime Endpoints (post-`v0.1.0.17`, unreleased on `main`, loopback listener)
+
+- Health & readiness: `/health`
+- Crawl & AI policy (`ai-train=no` advisory default): `/robots.txt`
+- Runtime overview: `/llms.txt`
+- Read-only public OpenAPI schema: `/api/v1/public/openapi.json`
+- Public OTT catalog: `/api/v1/ott/catalog`
+- Operator controls (`SetupAdmin` session; CSRF on writes; API-only — operator console UI pending): `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, `/api/v1/agent/audit`
+- Scoped Bearer MCP (default disabled `403`): `POST /api/v1/agent/mcp`
 
 ## Pages
 
 - [Overview](https://scottconverse.github.io/civiccast-lite/)
 - [User manual](https://github.com/scottconverse/civiccast-lite/blob/main/docs/USER-MANUAL.md)
+- [Loopback API reference](https://github.com/scottconverse/civiccast-lite/blob/main/docs/API.md)
 - [Source code](https://github.com/scottconverse/civiccast-lite)

@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -16,12 +17,15 @@ pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
 pub const MAX_RATE_LIMIT_PER_MINUTE: u32 = 600;
 const MAX_AUDIT_ENTRIES: usize = 250;
 const MAX_ACTIVE_TOKENS: usize = 64;
+const MAX_RETAINED_INACTIVE_TOKENS: usize = 128;
+const INVALID_AUTH_LIMIT_PER_MINUTE: usize = 30;
 const TOKEN_PREFIX: &str = "ccl_agent_";
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub const VALID_SCOPES: &[&str] = &["read", "schedule_read"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AgentAccessPolicy {
     pub public_agents_enabled: bool,
     pub ai_training_allowed: bool,
@@ -89,16 +93,33 @@ pub struct AgentAuditEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 struct PersistedAgentState {
     policy: AgentAccessPolicy,
     tokens: Vec<StoredAgentToken>,
     audit: Vec<AgentAuditEntry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct RejectedCallSummary {
+    pub total: u64,
+    pub disabled_403: u64,
+    pub auth_failed_401: u64,
+    pub revoked_401: u64,
+    pub expired_401: u64,
+    pub rate_limited_429: u64,
+    pub last_rejected_unix_ms: Option<i64>,
+}
+
 pub struct AgentAccessStore {
     state_path: PathBuf,
     inner: Mutex<PersistedAgentState>,
     rate_windows: Mutex<HashMap<String, VecDeque<i64>>>,
+    invalid_auth_window: Mutex<VecDeque<i64>>,
+    rejected_summary: Mutex<RejectedCallSummary>,
+    ping_count: AtomicU64,
+    last_ping_unix_ms: AtomicI64,
+    audit_persist_failures: AtomicU64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,10 +170,76 @@ impl AgentAccessStore {
             .unwrap_or("station");
         let state_path = database_path.with_file_name(format!("{base_name}.agent-access.json"));
         let state = if state_path.exists() {
-            let raw = fs::read_to_string(&state_path)
-                .map_err(|e| format!("failed to read agent access state: {e}"))?;
-            serde_json::from_str::<PersistedAgentState>(&raw)
-                .map_err(|e| format!("corrupt agent access state: {e}"))?
+            match fs::read_to_string(&state_path)
+                .map_err(|e| format!("failed to read agent access state: {e}"))
+                .and_then(|raw| {
+                    serde_json::from_str::<PersistedAgentState>(&raw)
+                        .map_err(|e| format!("corrupt agent access state: {e}"))
+                }) {
+                Ok(mut parsed) => {
+                    if !(1..=MAX_RATE_LIMIT_PER_MINUTE)
+                        .contains(&parsed.policy.rate_limit_per_minute)
+                    {
+                        eprintln!(
+                            "WARNING: invalid rate_limit_per_minute ({}) in '{}'; resetting to default {}.",
+                            parsed.policy.rate_limit_per_minute,
+                            state_path.display(),
+                            DEFAULT_RATE_LIMIT_PER_MINUTE
+                        );
+                        parsed.policy.rate_limit_per_minute = DEFAULT_RATE_LIMIT_PER_MINUTE;
+                    }
+                    parsed
+                }
+                Err(err) => {
+                    // Fail safe for privacy & availability: quarantine corrupt sidecar for forensics,
+                    // never block stationd startup, and disable BOTH public and delegated access until
+                    // an operator explicitly resets policy.
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let backup_path = state_path.with_file_name(format!(
+                        "{}.corrupt.{stamp}",
+                        state_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("agent-access.json")
+                    ));
+                    if let Err(rename_err) = fs::rename(&state_path, &backup_path) {
+                        eprintln!(
+                            "WARNING: failed to quarantine corrupt agent access sidecar '{}' -> '{}': {rename_err}",
+                            state_path.display(),
+                            backup_path.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "WARNING: quarantined corrupt agent access sidecar to '{}'.",
+                            backup_path.display()
+                        );
+                    }
+                    eprintln!(
+                        "WARNING: {err} at '{}'; falling back to safe closed defaults (public_agents_enabled=false, delegated_agents_enabled=false).",
+                        state_path.display()
+                    );
+                    let closed = PersistedAgentState {
+                        policy: AgentAccessPolicy {
+                            public_agents_enabled: false,
+                            ai_training_allowed: false,
+                            delegated_agents_enabled: false,
+                            rate_limit_per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
+                        },
+                        tokens: Vec::new(),
+                        audit: Vec::new(),
+                    };
+                    if let Err(persist_err) = persist_state(&state_path, &closed) {
+                        eprintln!(
+                            "WARNING: failed to persist closed fallback state to '{}': {persist_err}",
+                            state_path.display()
+                        );
+                    }
+                    closed
+                }
+            }
         } else {
             PersistedAgentState::default()
         };
@@ -160,6 +247,11 @@ impl AgentAccessStore {
             state_path,
             inner: Mutex::new(state),
             rate_windows: Mutex::new(HashMap::new()),
+            invalid_auth_window: Mutex::new(VecDeque::new()),
+            rejected_summary: Mutex::new(RejectedCallSummary::default()),
+            ping_count: AtomicU64::new(0),
+            last_ping_unix_ms: AtomicI64::new(0),
+            audit_persist_failures: AtomicU64::new(0),
         }))
     }
 
@@ -293,6 +385,7 @@ impl AgentAccessStore {
         let summary = AgentTokenSummary::from(&stored);
         let mut next_state = guard.clone();
         next_state.tokens.push(stored);
+        prune_inactive_tokens(&mut next_state.tokens, now_ms);
         persist_state(&self.state_path, &next_state).map_err(AgentStoreError::Storage)?;
         *guard = next_state;
         Ok((summary, full_token))
@@ -311,6 +404,7 @@ impl AgentAccessStore {
             let mut next_state = guard.clone();
             next_state.tokens[idx].revoked_at_unix_ms = Some(now_ms);
             let summary = AgentTokenSummary::from(&next_state.tokens[idx]);
+            prune_inactive_tokens(&mut next_state.tokens, now_ms);
             persist_state(&self.state_path, &next_state)?;
             *guard = next_state;
             return Ok(Some(summary));
@@ -323,9 +417,52 @@ impl AgentAccessStore {
         guard.audit.iter().rev().cloned().collect()
     }
 
+    pub fn rejected_summary(&self) -> RejectedCallSummary {
+        self.rejected_summary
+            .lock()
+            .expect("rejected summary mutex poisoned")
+            .clone()
+    }
+
+    pub fn ping_stats(&self) -> (u64, Option<i64>) {
+        let count = self.ping_count.load(Ordering::Relaxed);
+        let last = self.last_ping_unix_ms.load(Ordering::Relaxed);
+        (count, if last > 0 { Some(last) } else { None })
+    }
+
+    pub fn audit_persist_failures(&self) -> u64 {
+        self.audit_persist_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn record_ping(&self, now_ms: i64) {
+        self.ping_count.fetch_add(1, Ordering::Relaxed);
+        self.last_ping_unix_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    pub fn record_rejected(&self, code: &str, now_ms: i64) {
+        let mut s = self
+            .rejected_summary
+            .lock()
+            .expect("rejected summary mutex poisoned");
+        s.total = s.total.saturating_add(1);
+        match code {
+            "delegated_agents_disabled" => s.disabled_403 = s.disabled_403.saturating_add(1),
+            "agent_token_revoked" => s.revoked_401 = s.revoked_401.saturating_add(1),
+            "agent_token_expired" => s.expired_401 = s.expired_401.saturating_add(1),
+            "agent_rate_limited" | "agent_auth_rate_limited" => {
+                s.rate_limited_429 = s.rate_limited_429.saturating_add(1)
+            }
+            _ => s.auth_failed_401 = s.auth_failed_401.saturating_add(1),
+        }
+        s.last_rejected_unix_ms = Some(now_ms);
+    }
+
     pub fn record_audit(&self, mut entry: AgentAuditEntry) {
         entry.target = truncate_chars(&entry.target, 256);
         entry.outcome = truncate_chars(&entry.outcome, 64);
+        // Hold the state mutex across persist_state so an older audit snapshot can never race
+        // past and overwrite a newer token revocation or policy change (and zero calls are lost
+        // on restart; high-volume pings are excluded from this path).
         let mut guard = self.inner.lock().expect("agent access mutex poisoned");
         let mut next_state = guard.clone();
         next_state.audit.push(entry);
@@ -333,8 +470,50 @@ impl AgentAccessStore {
             let drain = next_state.audit.len() - MAX_AUDIT_ENTRIES;
             next_state.audit.drain(0..drain);
         }
-        if persist_state(&self.state_path, &next_state).is_ok() {
+        if let Err(err) = persist_state(&self.state_path, &next_state) {
+            self.audit_persist_failures.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "WARNING: failed to persist agent audit log to '{}': {err}",
+                self.state_path.display()
+            );
+        } else {
             *guard = next_state;
+        }
+    }
+
+    fn record_invalid_auth_and_check_throttle(&self, now_ms: i64) -> Option<u64> {
+        let mut q = self
+            .invalid_auth_window
+            .lock()
+            .expect("invalid auth window mutex poisoned");
+        let cutoff = now_ms.saturating_sub(60_000);
+        while q.front().is_some_and(|&ts| ts <= cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= INVALID_AUTH_LIMIT_PER_MINUTE {
+            let oldest = q.front().copied().unwrap_or(now_ms);
+            let remaining_ms = oldest.saturating_add(60_000).saturating_sub(now_ms);
+            return Some(((remaining_ms + 999) / 1_000).clamp(1, 60) as u64);
+        }
+        q.push_back(now_ms);
+        None
+    }
+
+    fn invalid_auth_failure(&self, now_ms: i64, code: &'static str, message: &'static str) -> BearerAuthFailure {
+        if let Some(retry_after) = self.record_invalid_auth_and_check_throttle(now_ms) {
+            BearerAuthFailure {
+                status: 429,
+                code: "agent_auth_rate_limited",
+                message: "Too many failed agent authentication attempts; retry later.",
+                retry_after_secs: Some(retry_after),
+            }
+        } else {
+            BearerAuthFailure {
+                status: 401,
+                code,
+                message,
+                retry_after_secs: None,
+            }
         }
     }
 
@@ -353,6 +532,8 @@ impl AgentAccessStore {
             });
         }
 
+        // Missing header does NOT burn the invalid-token throttle, and valid tokens are never
+        // locked out by someone else's failed Bearer attempts.
         let Some(raw) = auth_header.map(str::trim) else {
             return Err(BearerAuthFailure {
                 status: 401,
@@ -368,36 +549,32 @@ impl AgentAccessStore {
         {
             raw[7..].trim()
         } else {
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Authorization header must use Bearer <agent-token>.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Authorization header must use Bearer <agent-token>.",
+            ));
         };
         let Some(rest) = token.strip_prefix(TOKEN_PREFIX) else {
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Invalid agent token format.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Invalid agent token format.",
+            ));
         };
         let Some((token_id, secret)) = rest.split_once('.') else {
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Invalid agent token format.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Invalid agent token format.",
+            ));
         };
         if token_id.is_empty() || secret.is_empty() {
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Invalid agent token format.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Invalid agent token format.",
+            ));
         }
 
         let candidate_hash = sha256_hex(secret.as_bytes());
@@ -411,20 +588,18 @@ impl AgentAccessStore {
         };
 
         let Some(stored) = matched else {
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Unknown or invalid agent token.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Unknown or invalid agent token.",
+            ));
         };
         if !constant_time_eq(stored.secret_sha256.as_bytes(), candidate_hash.as_bytes()) {
-            return Err(BearerAuthFailure {
-                status: 401,
-                code: "invalid_agent_token",
-                message: "Unknown or invalid agent token.",
-                retry_after_secs: None,
-            });
+            return Err(self.invalid_auth_failure(
+                now_ms,
+                "invalid_agent_token",
+                "Unknown or invalid agent token.",
+            ));
         }
         if stored.revoked_at_unix_ms.is_some() {
             return Err(BearerAuthFailure {
@@ -446,14 +621,17 @@ impl AgentAccessStore {
             });
         }
 
-        // Enforce per-token sliding 60-second rate limit
+        // Enforce per-token sliding 60-second rate limit and sweep stale windows.
         let limit = policy.rate_limit_per_minute as usize;
         let mut windows = self.rate_windows.lock().expect("rate window mutex poisoned");
-        let queue = windows.entry(stored.id.clone()).or_default();
         let cutoff = now_ms.saturating_sub(60_000);
-        while queue.front().is_some_and(|&ts| ts <= cutoff) {
-            queue.pop_front();
-        }
+        windows.retain(|k, q| {
+            while q.front().is_some_and(|&ts| ts <= cutoff) {
+                q.pop_front();
+            }
+            k == &stored.id || !q.is_empty()
+        });
+        let queue = windows.entry(stored.id.clone()).or_default();
         if queue.len() >= limit {
             let oldest = queue.front().copied().unwrap_or(now_ms);
             let remaining_ms = oldest.saturating_add(60_000).saturating_sub(now_ms);
@@ -547,11 +725,40 @@ fn replace_state_file(source: &Path, destination: &Path) -> std::io::Result<()> 
     fs::rename(source, destination)?;
     if let Some(parent) = destination.parent()
         && !parent.as_os_str().is_empty()
-        && let Ok(dir) = fs::File::open(parent)
     {
-        let _ = dir.sync_all();
+        let dir = fs::File::open(parent)?;
+        dir.sync_all()?;
     }
     Ok(())
+}
+
+fn prune_inactive_tokens(tokens: &mut Vec<StoredAgentToken>, now_ms: i64) {
+    let mut inactive: Vec<(usize, i64)> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| {
+            let is_inactive = t.revoked_at_unix_ms.is_some()
+                || t.expires_at_unix_ms.is_some_and(|exp| now_ms >= exp);
+            is_inactive.then(|| (idx, t.revoked_at_unix_ms.or(t.expires_at_unix_ms).unwrap_or(0)))
+        })
+        .collect();
+    if inactive.len() <= MAX_RETAINED_INACTIVE_TOKENS {
+        return;
+    }
+    // Evict oldest-inactive tokens first rather than oldest-created.
+    inactive.sort_by_key(|&(_, ts)| ts);
+    let drop_count = inactive.len() - MAX_RETAINED_INACTIVE_TOKENS;
+    let drop_indices: BTreeSet<usize> = inactive
+        .into_iter()
+        .take(drop_count)
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut idx = 0usize;
+    tokens.retain(|_| {
+        let keep = !drop_indices.contains(&idx);
+        idx += 1;
+        keep
+    });
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -628,7 +835,7 @@ pub fn render_llms_txt() -> String {
         "",
         "## Delegated Agent Access (Operator-Controlled)",
         "- MCP JSON-RPC endpoint: `POST /api/v1/agent/mcp` (requires scoped `Authorization: Bearer ccl_agent_...` token and operator opt-in).",
-        "- Operator controls: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `/api/v1/agent/audit` (SetupAdmin session + CSRF required).",
+        "- Operator controls: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, `/api/v1/agent/audit` (SetupAdmin session; CSRF on writes; API-only — operator console UI pending).",
         "",
     ]
     .join("\n")
@@ -763,8 +970,9 @@ pub fn handle_mcp_request(
     let principal = match api.agent_access.authenticate_bearer(auth_header, now_ms) {
         Ok(p) => p,
         Err(fail) => {
-            // Do not persist audit writes on unauthenticated, revoked, expired, or rate-limited
-            // rejections so repeated failed requests cannot churn disk or evict real audit history.
+            // Do not persist per-request disk audit writes on rejected probes (prevents disk-churn
+            // DoS). Instead, track bounded in-memory counters surfaced via GET /api/v1/agent/audit.
+            api.agent_access.record_rejected(fail.code, now_ms);
             let resp = error_response(fail.status, fail.code, fail.message);
             return if fail.status == 429 {
                 let retry_after = fail.retry_after_secs.unwrap_or(60).to_string();
@@ -880,7 +1088,11 @@ pub fn handle_mcp_request(
             });
             (json_rpc_ok(id, result), "mcp:initialize".to_string(), "ok")
         }
-        "ping" => (json_rpc_ok(id, json!({})), "mcp:ping".to_string(), "ok"),
+        "ping" => {
+            // Track liveness pings in memory only so 250 pings can never evict tool-read audit logs.
+            api.agent_access.record_ping(now_ms);
+            return json_rpc_ok(id, json!({}));
+        }
         "tools/list" => {
             let tools = json!({
                 "tools": [
