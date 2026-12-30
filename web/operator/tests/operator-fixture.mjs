@@ -122,6 +122,7 @@ function initialState() {
     authenticated: false,
     authStatusUnavailable: false,
     logoutFailure: false,
+    roles: [...SESSION.roles],
     loginAttempts: [],
     ingestFailure: null,
     ingestRequests: [],
@@ -129,6 +130,34 @@ function initialState() {
     liveSession: null,
     liveAudit: [],
     liveTransitions: [],
+    agentPolicy: {
+      public_agents_enabled: true,
+      ai_training_allowed: false,
+      delegated_agents_enabled: false,
+      rate_limit_per_minute: 60,
+    },
+    agentTokens: [],
+    agentAuditEntries: [
+      {
+        timestamp_unix_ms: FIXED_TIME,
+        token_id: "seedtok01",
+        token_name: "Seeded Reader",
+        method: "POST",
+        target: "mcp:tool:station_health",
+        outcome: "ok",
+        status_code: 200,
+      },
+    ],
+    agentRejectedSummary: {
+      total: 3,
+      disabled_403: 1,
+      auth_failed_401: 1,
+      revoked_401: 0,
+      expired_401: 0,
+      rate_limited_429: 1,
+      last_rejected_unix_ms: FIXED_TIME,
+    },
+    agentPingCount: 42,
     staticRequests: [],
     unhandledRequests: [],
   };
@@ -202,7 +231,7 @@ export async function startOperatorFixture() {
     if (pathname === "/api/v1/auth/status" && method === "GET") {
       if (state.authStatusUnavailable) return sendBytes(response, method, 503, "Service unavailable", "text/plain; charset=utf-8");
       if (!state.authenticated) return sendJson(response, method, 200, { schema_version: 1, state: "login_required" });
-      return sendJson(response, method, 200, { schema_version: 1, state: "authenticated", session: SESSION });
+      return sendJson(response, method, 200, { schema_version: 1, state: "authenticated", session: { ...SESSION, roles: state.roles } });
     }
 
     if (pathname === "/api/v1/auth/login" && method === "POST") {
@@ -216,12 +245,12 @@ export async function startOperatorFixture() {
         });
       }
       state.authenticated = true;
-      return sendJson(response, method, 200, { session: SESSION });
+      return sendJson(response, method, 200, { session: { ...SESSION, roles: state.roles } });
     }
 
     if (pathname === "/api/v1/auth/session" && method === "GET") {
       if (!state.authenticated) return sendJson(response, method, 401, { detail: "Fixture sign in required." });
-      return sendJson(response, method, 200, { session: SESSION });
+      return sendJson(response, method, 200, { session: { ...SESSION, roles: state.roles } });
     }
 
     if (pathname === "/api/v1/auth/logout" && method === "POST") {
@@ -242,6 +271,66 @@ export async function startOperatorFixture() {
     if (pathname === "/api/v1/system-resources/latest" && method === "GET") return sendJson(response, method, 200, null);
     if (pathname === "/api/v1/updates/status" && method === "GET") return sendJson(response, method, 200, UPDATE_STATUS);
     if (pathname === "/api/v1/runtime-safe-to-air" && method === "GET") return sendJson(response, method, 200, RUNTIME);
+
+    if (pathname === "/api/v1/agent/policy" && method === "GET") {
+      if (!state.roles.includes("setup_admin")) return sendJson(response, method, 403, { detail: "SetupAdmin role required." });
+      return sendJson(response, method, 200, state.agentPolicy);
+    }
+    if (pathname === "/api/v1/agent/policy" && method === "PUT") {
+      if (!state.roles.includes("setup_admin")) return sendJson(response, method, 403, { detail: "SetupAdmin role required." });
+      const body = await readJson(request).catch(() => null);
+      if (!body || typeof body !== "object") return sendJson(response, method, 400, { detail: "Invalid JSON." });
+      const next = { ...state.agentPolicy };
+      if (typeof body.public_agents_enabled === "boolean") next.public_agents_enabled = body.public_agents_enabled;
+      if (typeof body.ai_training_allowed === "boolean") next.ai_training_allowed = body.ai_training_allowed;
+      if (typeof body.delegated_agents_enabled === "boolean") next.delegated_agents_enabled = body.delegated_agents_enabled;
+      if (typeof body.rate_limit_per_minute === "number") {
+        if (body.rate_limit_per_minute < 1 || body.rate_limit_per_minute > 600) {
+          return sendJson(response, method, 422, { detail: "rate_limit_per_minute must be between 1 and 600." });
+        }
+        next.rate_limit_per_minute = body.rate_limit_per_minute;
+      }
+      state.agentPolicy = next;
+      return sendJson(response, method, 200, state.agentPolicy);
+    }
+    if (pathname === "/api/v1/agent/tokens" && method === "GET") {
+      if (!state.roles.includes("setup_admin")) return sendJson(response, method, 403, { detail: "SetupAdmin role required." });
+      return sendJson(response, method, 200, { tokens: state.agentTokens });
+    }
+    if (pathname === "/api/v1/agent/tokens" && method === "POST") {
+      if (!state.roles.includes("setup_admin")) return sendJson(response, method, 403, { detail: "SetupAdmin role required." });
+      const body = await readJson(request).catch(() => ({}));
+      const id = `tok${String(state.agentTokens.length + 1).padStart(13, "0")}`;
+      const token = {
+        id,
+        name: String(body.name ?? "").trim(),
+        scopes: Array.isArray(body.scopes) && body.scopes.length > 0 ? body.scopes : ["read"],
+        created_at_unix_ms: FIXED_TIME,
+        expires_at_unix_ms: typeof body.ttl_seconds === "number" ? FIXED_TIME + body.ttl_seconds * 1000 : null,
+        revoked_at_unix_ms: null,
+        created_by: ACCOUNT_ID,
+      };
+      state.agentTokens.push(token);
+      return sendJson(response, method, 201, { token, bearer_token: `ccl_agent_${id}.fixtureSecretValue123456` });
+    }
+    if (pathname.startsWith("/api/v1/agent/tokens/") && method === "DELETE") {
+      if (!state.roles.includes("setup_admin")) return sendJson(response, method, 403, { detail: "SetupAdmin role required." });
+      const tokenId = pathname.slice("/api/v1/agent/tokens/".length);
+      const token = state.agentTokens.find((item) => item.id === tokenId);
+      if (!token) return sendJson(response, method, 404, { detail: "Agent token not found." });
+      token.revoked_at_unix_ms = FIXED_TIME + 1000;
+      return sendJson(response, method, 200, { token });
+    }
+    if (pathname === "/api/v1/agent/audit" && method === "GET") {
+      if (!state.roles.includes("setup_admin")) return sendJson(response, method, 403, { detail: "SetupAdmin role required." });
+      return sendJson(response, method, 200, {
+        entries: state.agentAuditEntries,
+        rejected_summary: state.agentRejectedSummary,
+        ping_count: state.agentPingCount,
+        last_ping_unix_ms: FIXED_TIME,
+        audit_persist_failures: 0,
+      });
+    }
 
     if (
       method === "GET" &&

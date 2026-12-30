@@ -74,7 +74,7 @@ Main-branch builds after `v0.1.0.17` follow the **ForkCommons Agent-Ready Standa
 
 - **Public discovery defaults ON** for station health, the catalog, and plain-text discovery guides (`/robots.txt` and `/llms.txt`).
 - **AI model training crawlers default OFF** (`ai-train=no` in `robots.txt` — a polite request telling crawlers not to train on your site) unless a Setup Admin turns them on.
-- **Delegated AI assistant tools (Model Context Protocol, or MCP) default OFF.** An assistant cannot call those tools unless a Setup Admin explicitly enables delegated access and creates a limited, expirable, revocable access token. You can turn access off or revoke a token at any time. Operator console web UI controls for these toggles follow in a later release.
+- **Delegated AI assistant tools (Model Context Protocol, or MCP) default OFF.** An assistant cannot call those tools unless a Setup Admin explicitly opens **Agent Access** in the operator console (`?view=agent`), enables delegated access, and creates a limited, expirable, revocable access token. You can turn access off or revoke a token in two clicks at any time, and newly created tokens are shown once so you can copy them safely.
 
 ## Technical users
 
@@ -111,7 +111,7 @@ These steps apply to main-branch builds with finished-meeting uploads.
 
 ### Agent-Ready discovery, scoped tokens, and MCP (post-v0.1.0.17 `main`)
 
-Main-branch builds expose discovery endpoints and a `SetupAdmin`-gated MCP backend on the loopback-only `stationd` listener (`127.0.0.1` by default; state persisted atomically in `<station.db>.agent-access.json`; operator UI toggles follow in a later release):
+Main-branch builds expose discovery endpoints, a `SetupAdmin`-gated MCP backend, and the **Agent Access** operator console screen (`?view=agent`) on the loopback-only `stationd` listener (`127.0.0.1` by default; state persisted atomically in `<station.db>.agent-access.json`):
 
 - **Read-only discovery routes (no session on the loopback listener):** `GET /robots.txt` (reflects live policy via `Content-Signal`), `GET /llms.txt`, `GET /api/v1/public/openapi.json`, `GET /health`, and `GET /api/v1/ott/catalog`.
 - **Operator management (`SetupAdmin` session; unsafe writes `PUT`/`POST`/`DELETE` also require CSRF + exact `Origin` / `Sec-Fetch-Site: same-origin`):**
