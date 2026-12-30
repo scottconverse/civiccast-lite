@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "product": "CivicCast Lite",
+  "summary": "Open-source Rust broadcast playout daemon for community cable TV, station HLS, and live feeds (Agent-Ready discovery, scoped Bearer MCP, and operator policy/token/audit API endpoints added on main post-v0.1.0.17; operator web UI controls follow in Wave 2).",
+  "version": "0.1.0.17",
+  "license": "Apache-2.0",
+  "homepage": "https://scottconverse.github.io/civiccast-lite/",
+  "repository": "https://github.com/scottconverse/civiccast-lite",
+  "agent_readiness_level": 3,
+  "platforms": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "install_kind": "exe",
+      "download_url": "https://github.com/scottconverse/civiccast-lite/releases/download/v0.1.0.17/CivicCast-Lite-0.1.0.17-windows-x64-setup.exe",
+      "checksums_url": "https://github.com/scottconverse/civiccast-lite/releases/download/v0.1.0.17/SHA256SUMS.txt",
+      "signature_note": "Signed with Scott Converse Authenticode signature on GitHub Releases.",
+      "silent_install": "CivicCast-Lite-0.1.0.17-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+      "headless_bootstrap": "stationd auth issue-bootstrap-handoff --database \"C:\\ProgramData\\TownLight Station\\station.db\" --handoff \"C:\\ProgramData\\TownLight Station\\operator-bootstrap.capability\""
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "install_kind": "pkg",
+      "download_url": "https://github.com/scottconverse/civiccast-lite/releases/download/v0.1.0.17/CivicCast-Lite-0.1.0.17-arm64.pkg",
+      "checksums_url": "https://github.com/scottconverse/civiccast-lite/releases/download/v0.1.0.17/SHA256SUMS.txt",
+      "signature_note": "Developer ID signed, notarized, and stapled Apple silicon .pkg.",
+      "silent_install": "sudo installer -pkg CivicCast-Lite-0.1.0.17-arm64.pkg -target /",
+      "headless_bootstrap": "sudo -u _civiccastlab env CIVICCAST_CREDENTIAL_DIRECTORY=\"/Library/Application Support/CivicCast Lab/credentials\" \"/Library/Application Support/CivicCast Lab/app/bin/stationd\" auth issue-bootstrap-handoff --database \"/Library/Application Support/CivicCast Lab/state/station.db\" --handoff \"/Library/Application Support/CivicCast Lab/state/operator-bootstrap.capability\""
+    },
+    {
+      "os": "linux",
+      "arch": "x64",
+      "install_kind": "deb",
+      "download_url": "https://github.com/scottconverse/civiccast-lite/releases/download/v0.1.0.17/CivicCast-Lite-0.1.0.17-ubuntu26-amd64.deb",
+      "checksums_url": "https://github.com/scottconverse/civiccast-lite/releases/download/v0.1.0.17/SHA256SUMS.txt",
+      "signature_note": "Verify SHA256SUMS.txt before installation.",
+      "silent_install": "sudo apt-get install -y ./CivicCast-Lite-0.1.0.17-ubuntu26-amd64.deb",
+      "headless_bootstrap": "/usr/lib/civiccast-lab/stationd auth issue-bootstrap-handoff --database /var/lib/civiccast-lab/station.db --handoff /var/lib/civiccast-lab/operator-bootstrap.capability"
+    }
+  ],
+  "health_endpoints": [
+    "/health"
+  ],
+  "doctor_command": null,
+  "public_endpoints": {
+    "robots_txt": "/robots.txt",
+    "llms_txt": "/llms.txt",
+    "openapi_public": "/api/v1/public/openapi.json",
+    "api_base": "/api/v1/ott",
+    "mcp_public": null,
+    "mcp_agent": "/api/v1/agent/mcp"
+  },
+  "operator_controls": {
+    "public_agents_default": true,
+    "ai_training_default": false,
+    "delegated_agents_default": false,
+    "token_auth": "scoped-bearer",
+    "policy_endpoints": [
+      "/api/v1/agent/policy",
+      "/api/v1/agent/tokens"
+    ],
+    "audit_endpoint": "/api/v1/agent/audit"
+  },
+  "human_only_gates": [
+    "Agent policy, token issuance, and revocation (/api/v1/agent/policy, /api/v1/agent/tokens)",
+    "Operator account bootstrap, login, and password rotation (/api/v1/auth/*)",
+    "Schedule publication, channel egress, and YouTube upload authorization"
+  ]
+}
