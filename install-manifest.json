@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "product": "CivicCast Lite",
-  "summary": "Open-source Rust broadcast playout daemon for community cable TV, station HLS, and live feeds (Agent-Ready discovery, scoped Bearer MCP, and operator policy/token/audit API endpoints added on main post-v0.1.0.17; operator web UI controls follow in a later release).",
+  "summary": "Open-source Rust broadcast playout daemon for community cable TV, station HLS, and live feeds (Agent-Ready discovery, scoped Bearer MCP, operator policy/token/audit API endpoints, and clickable Agent Access operator console screen at ?view=agent added on main post-v0.1.0.17).",
   "version": "0.1.0.17",
   "license": "Apache-2.0",
   "homepage": "https://scottconverse.github.io/civiccast-lite/",

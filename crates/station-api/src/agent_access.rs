@@ -835,7 +835,7 @@ pub fn render_llms_txt() -> String {
         "",
         "## Delegated Agent Access (Operator-Controlled)",
         "- MCP JSON-RPC endpoint: `POST /api/v1/agent/mcp` (requires scoped `Authorization: Bearer ccl_agent_...` token and operator opt-in).",
-        "- Operator controls: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, `/api/v1/agent/audit` (SetupAdmin session; CSRF on writes; API-only — operator console UI pending).",
+        "- Operator controls: `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, `/api/v1/agent/audit` (SetupAdmin session; CSRF on writes; operator console screen at `?view=agent`).",
         "",
     ]
     .join("\n")

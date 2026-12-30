@@ -426,3 +426,31 @@ form { display:grid; gap:16px; margin-top:20px; }label { display:grid; gap:7px; 
   .cg-operator-header .header-actions { grid-template-columns:1fr; }
   .cg-operator-header .header-actions .cg-channel-picker,.cg-operator-header .header-actions .cg-channel-badge,.cg-operator-header .header-actions .secondary { grid-column:auto; width:100%; }
 }
+
+/* Agent Access operator controls */
+.agent-layout { display:grid; gap:14px; }
+.agent-grid { align-items:start; }
+.agent-form { display:grid; gap:12px; }
+.agent-toggle { align-items:flex-start; gap:10px; min-height:44px; padding:6px 0; }
+.agent-toggle > span { display:grid; gap:2px; }
+.agent-toggle strong { color:var(--ink); font-size:12px; }
+.agent-toggle small { color:#5d746b; font-size:11px; line-height:1.4; }
+.agent-field { display:grid; gap:5px; color:var(--ink); font-size:12px; font-weight:700; }
+.agent-field small { color:#5d746b; font-size:11px; font-weight:400; line-height:1.4; }
+.agent-field input { width:100%; min-height:44px; }
+.agent-scopes { display:grid; gap:6px; margin:0; padding:10px 12px; border:1px solid var(--line); border-radius:8px; }
+.agent-scopes legend { padding:0 4px; color:var(--ink); font-size:12px; font-weight:700; }
+.agent-scopes label { min-height:44px; font-size:12px; }
+.agent-token-reveal { display:grid; gap:10px; border-color:#d8b46a; background:#fffaf0; }
+.agent-token-reveal-row { display:grid; gap:6px; }
+.agent-token-reveal-row label { color:var(--ink); font-size:12px; font-weight:700; }
+.agent-bearer-input { width:100%; min-height:44px; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; user-select:all; }
+.agent-action-button, .agent-revoke-confirm button { min-height:44px; }
+.agent-metrics { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; margin:0 0 12px; }
+.agent-metrics > div { display:grid; gap:4px; padding:12px; border:1px solid var(--line); border-radius:8px; background:#fbfcfa; }
+.agent-metrics dt { color:#4f6c62; font-size:11px; font-weight:700; }
+.agent-metrics dd { margin:0; color:var(--ink); font-size:22px; font-weight:700; }
+.agent-metrics small { color:#5d746b; font-size:11px; line-height:1.4; }
+@media (max-width:760px) {
+  .agent-metrics { grid-template-columns:1fr; }
+}

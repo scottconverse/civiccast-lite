@@ -549,6 +549,68 @@ test("TEST-001 tracked operator bundle browser regression", { timeout: 120_000 }
     await t.test("UX-001 keyboard reaches Settings after sidebar scroll at 1280x720", async () => {
       await keyboardReachesSettings(browser, fixture, DEFAULT_VIEWPORT);
     });
+
+    await t.test("Agent Access UI saves policy, mints one-time token, revokes, and gates non-admins", async () => {
+      fixture.reset();
+      const tracked = await createTrackedPage(browser, fixture, DEFAULT_VIEWPORT);
+      try {
+        const { page } = tracked;
+        await openOperator(page, fixture);
+        await signIn(page);
+        await page.getByRole("heading", { name: "Station overview", exact: true }).waitFor({ state: "visible" });
+
+        await page.locator("aside.sidebar").getByRole("button", { name: "Agent Access", exact: true }).click();
+        await page.getByRole("heading", { name: "Agent Access", exact: true }).waitFor({ state: "visible" });
+        assert.equal(new URL(page.url()).searchParams.get("view"), "agent");
+
+        // Audit metrics rendered from backend fixture
+        await page.getByText("42", { exact: true }).waitFor({ state: "visible" });
+        await page.getByText("mcp:tool:station_health", { exact: true }).waitFor({ state: "visible" });
+
+        // Update policy & rate limit
+        await page.getByLabel(/Allow delegated agents/).check();
+        await page.getByLabel(/Rate limit/).fill("90");
+        await page.getByRole("button", { name: "Save policy", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Agent access policy saved." }).waitFor({ state: "visible" });
+        assert.equal(fixture.state.agentPolicy.delegated_agents_enabled, true);
+        assert.equal(fixture.state.agentPolicy.rate_limit_per_minute, 90);
+
+        // Mint bearer token and verify one-time reveal + dismiss
+        await page.locator("#agent-token-name").fill("CI Reader");
+        await page.getByRole("button", { name: "Create token", exact: true }).click();
+        const bearerInput = page.locator("#minted-agent-bearer");
+        await bearerInput.waitFor({ state: "visible" });
+        assert.match(await bearerInput.inputValue(), /^ccl_agent_/);
+        await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+        assert.equal(await bearerInput.count(), 0);
+
+        // Two-click revoke
+        await page.getByRole("button", { name: "Revoke", exact: true }).click();
+        await page.getByRole("button", { name: "Confirm revoke", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: 'Revoked agent token "CI Reader".' }).waitFor({ state: "visible" });
+        assert.ok(fixture.state.agentTokens[0].revoked_at_unix_ms !== null);
+
+        await tracked.assertClean();
+      } finally {
+        await tracked.close();
+      }
+
+      // Non-admin read-only state
+      fixture.reset();
+      fixture.state.roles = ["meeting_operator"];
+      const nonAdmin = await createTrackedPage(browser, fixture, DEFAULT_VIEWPORT);
+      try {
+        const { page } = nonAdmin;
+        await openOperator(page, fixture);
+        await signIn(page);
+        await page.locator("aside.sidebar").getByRole("button", { name: "Agent Access", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: /Read-only access/ }).waitFor({ state: "visible" });
+        assert.equal(await page.getByRole("button", { name: "Save policy", exact: true }).count(), 0);
+        await nonAdmin.assertClean();
+      } finally {
+        await nonAdmin.close();
+      }
+    });
   } finally {
     if (browser) await browser.close();
     await fixture.close();

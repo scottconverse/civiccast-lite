@@ -74,7 +74,7 @@ Main-branch builds after `v0.1.0.17` follow the **ForkCommons Agent-Ready Standa
 
 - **Public discovery defaults ON** for station health, the catalog, and plain-text discovery guides (`/robots.txt` and `/llms.txt`).
 - **AI model training crawlers default OFF** (`ai-train=no` in `robots.txt` — a polite request telling crawlers not to train on your site) unless a Setup Admin turns them on.
-- **Delegated AI assistant tools (Model Context Protocol, or MCP) default OFF.** An assistant cannot call those tools unless a Setup Admin explicitly enables delegated access and creates a limited, expirable, revocable access token. You can turn access off or revoke a token at any time. Operator console web UI controls for these toggles follow in a later release.
+- **Delegated AI assistant tools (Model Context Protocol, or MCP) default OFF.** An assistant cannot call those tools unless a Setup Admin explicitly opens **Agent Access** in the operator console (`?view=agent`), enables delegated access, and creates a limited, expirable, revocable access token. You can turn access off or revoke a token in two clicks at any time, and newly created tokens are shown once so you can copy them safely.
 
 ## Technical users
 
@@ -111,7 +111,7 @@ These steps apply to main-branch builds with finished-meeting uploads.
 
 ### Agent-Ready discovery, scoped tokens, and MCP (post-v0.1.0.17 `main`)
 
-Main-branch builds expose discovery endpoints and a `SetupAdmin`-gated MCP backend on the loopback-only `stationd` listener (`127.0.0.1` by default; state persisted atomically in `<station.db>.agent-access.json`; operator UI toggles follow in a later release):
+Main-branch builds expose discovery endpoints, a `SetupAdmin`-gated MCP service, and the **Agent Access** operator console screen (`?view=agent`) on the loopback-only `stationd` listener (`127.0.0.1` by default; state persisted atomically in `<station.db>.agent-access.json`):
 
 - **Read-only discovery routes (no session on the loopback listener):** `GET /robots.txt` (reflects live policy via `Content-Signal`), `GET /llms.txt`, `GET /api/v1/public/openapi.json`, `GET /health`, and `GET /api/v1/ott/catalog`.
 - **Operator management (`SetupAdmin` session; unsafe writes `PUT`/`POST`/`DELETE` also require CSRF + exact `Origin` / `Sec-Fetch-Site: same-origin`):**
@@ -119,7 +119,7 @@ Main-branch builds expose discovery endpoints and a `SetupAdmin`-gated MCP backe
   - `GET/POST /api/v1/agent/tokens` and `DELETE /api/v1/agent/tokens/{id}`
   - `GET /api/v1/agent/audit` (bounded 250-entry log of authenticated MCP tool/protocol calls excluding `ping`; also returns `rejected_summary`, `ping_count`, `last_ping_unix_ms`, and `audit_persist_failures` so rejected probes never churn disk and `ping` floods cannot evict tool-read records)
 - **Delegated MCP (`POST /api/v1/agent/mcp`):** Off by default (`403 delegated_agents_disabled`). Accepts only `Authorization: Bearer ccl_agent_...` tokens with `read` (`station_health`, `station_profile`, `public_catalog`, `list_channels`, sanitized `station_box_profile`) or `schedule_read` (`list_self_test_schedules`) scopes. Safe non-`POST` methods (`GET`, `HEAD`, `OPTIONS`) and same-origin unsafe non-`POST` requests return `405 Method Not Allowed` with `Allow: POST`; unsafe non-`POST` requests lacking matching `Origin` / `Sec-Fetch-Site: same-origin` return `403` first. Rate-limited requests and invalid-Bearer probes return `429` with computed `Retry-After` (valid tokens are checked first so failed attempts from other callers never lock out a valid token, and missing `Authorization` headers do not consume the invalid-token throttle). State and tool-read audit entries persist immediately under the store mutex. If `<station.db>.agent-access.json` is corrupt or unreadable, `stationd` quarantines it to `<station.db>.agent-access.json.corrupt.<stamp>`, persists closed defaults (`public_agents_enabled = false`, `delegated_agents_enabled = false`) across restarts until an operator updates policy, logs a warning, and continues booting normally. Operators can revoke a token anytime via `DELETE /api/v1/agent/tokens/{id}`.
-- **Machine-readable install manifest:** [`install-manifest.json`](../install-manifest.json) declares `agent_readiness_level: 1` (published `v0.1.0.17` release) and `unreleased_main_level: 3` (post-`v0.1.0.17` `main` backend), listing all three `v0.1.0.17` release packages, `SHA256SUMS.txt`, and exact `stationd auth issue-bootstrap-handoff` commands.
+- **Machine-readable install manifest:** [`install-manifest.json`](../install-manifest.json) declares `agent_readiness_level: 1` (published `v0.1.0.17` release) and `unreleased_main_level: 3` (post-`v0.1.0.17` `main` API and operator console screen), listing all three `v0.1.0.17` release packages, `SHA256SUMS.txt`, and exact `stationd auth issue-bootstrap-handoff` commands.
 
 ### Back up and recover
 
