@@ -221,7 +221,7 @@ impl AgentAccessStore {
                         "WARNING: {err} at '{}'; falling back to safe closed defaults (public_agents_enabled=false, delegated_agents_enabled=false).",
                         state_path.display()
                     );
-                    PersistedAgentState {
+                    let closed = PersistedAgentState {
                         policy: AgentAccessPolicy {
                             public_agents_enabled: false,
                             ai_training_allowed: false,
@@ -230,7 +230,14 @@ impl AgentAccessStore {
                         },
                         tokens: Vec::new(),
                         audit: Vec::new(),
+                    };
+                    if let Err(persist_err) = persist_state(&state_path, &closed) {
+                        eprintln!(
+                            "WARNING: failed to persist closed fallback state to '{}': {persist_err}",
+                            state_path.display()
+                        );
                     }
+                    closed
                 }
             }
         } else {

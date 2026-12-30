@@ -368,7 +368,7 @@ fn corrupt_and_missing_field_sidecar_fails_safe_and_boots() {
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
         let server_db = db.clone();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let _ = serve_until(listener, server_db, server_stop);
         });
 
@@ -391,9 +391,9 @@ fn corrupt_and_missing_field_sidecar_fails_safe_and_boots() {
         assert_eq!(m_code, 403, "expected delegated MCP disabled after bad sidecar: {m_body}");
 
         // Verify corrupt JSON quarantined to .corrupt.* and public_agents_enabled failed closed to false.
+        let dir = sidecar.parent().unwrap();
+        let prefix = format!("{}.corrupt.", sidecar.file_name().unwrap().to_str().unwrap());
         if payload == "{not valid json" {
-            let dir = sidecar.parent().unwrap();
-            let prefix = format!("{}.corrupt.", sidecar.file_name().unwrap().to_str().unwrap());
             let has_backup = std::fs::read_dir(dir)
                 .unwrap()
                 .filter_map(|e| e.ok())
@@ -409,8 +409,50 @@ fn corrupt_and_missing_field_sidecar_fails_safe_and_boots() {
         assert!(rb.contains("search=no, ai-input=no"), "expected fail-closed robots.txt: {rb}");
 
         stop.store(true, Ordering::Release);
+        let _ = handle.join();
+
+        // Second restart must keep the closed policy persisted until an operator explicitly updates it.
+        if payload == "{not valid json" {
+            let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address2 = listener2.local_addr().unwrap();
+            let stop2 = Arc::new(AtomicBool::new(false));
+            let server_stop2 = Arc::clone(&stop2);
+            let server_db2 = db.clone();
+            let handle2 = thread::spawn(move || {
+                let _ = serve_until(listener2, server_db2, server_stop2);
+            });
+
+            let (rc2, _, rb2) = send_http(
+                address2,
+                format!("GET /robots.txt HTTP/1.1\r\nHost: {address2}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            assert_eq!(rc2, 200);
+            assert!(rb2.contains("search=no, ai-input=no"), "expected fail-closed robots.txt on 2nd boot: {rb2}");
+            assert!(rb2.contains("Disallow: /"), "expected Disallow: / on 2nd boot: {rb2}");
+
+            let mut req2 = format!(
+                "POST /api/v1/agent/mcp HTTP/1.1\r\nHost: {address2}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req2.extend_from_slice(&body);
+            let (m_code2, _, m_body2) = send_http(address2, &req2);
+            assert_eq!(m_code2, 403, "expected delegated MCP disabled on 2nd boot: {m_body2}");
+
+            stop2.store(true, Ordering::Release);
+            let _ = handle2.join();
+        }
+
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&sidecar);
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 }
 
