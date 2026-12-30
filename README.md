@@ -46,6 +46,15 @@ Earlier playout and capacity checks:
 
 The 3-, 6-, and 9-channel figures describe test tiers. Capacity depends on the machine, media, encoder, and outputs.
 
+## Agent-Ready access (Level 3 backend, unreleased on `main`)
+
+Post-`v0.1.0.17` source builds implement the **Level 3 backend** of the [ForkCommons Agent-Ready Standard](https://github.com/forkcommons/.github/blob/main/docs/AGENT-READY-STANDARD.md) on the loopback-only `stationd` listener (`127.0.0.1` by default — external agents reach it only if you front it with a reverse proxy; the separate static HLS viewer site is independent). Operator web UI controls follow in a later release:
+
+- **Discovery (read-only on the listener):** `GET /robots.txt` (dynamic `Content-Signal` directive from operator policy; `ai-train=no` requests crawlers not to train, rather than blocking at the network layer), `GET /llms.txt`, and read-only `GET /api/v1/public/openapi.json` (plus existing `/health` and `/api/v1/ott/catalog`).
+- **Operator controls (`SetupAdmin` session; unsafe writes also require CSRF):** `GET/PUT /api/v1/agent/policy`, `GET/POST /api/v1/agent/tokens`, `DELETE /api/v1/agent/tokens/{id}`, and `GET /api/v1/agent/audit`.
+- **Scoped Bearer MCP:** `POST /api/v1/agent/mcp` (default **disabled** via `delegated_agents_enabled = false`) accepts only `Authorization: Bearer ccl_agent_...` tokens with `read` or `schedule_read` scopes, sliding-window rate limits (`Retry-After`), sanitized projections for `list_channels` and `station_box_profile`, and atomic `{db}.agent-access.json` persistence (`MoveFileExW` on Windows, rename + directory sync on Unix). Safe non-`POST` methods (`GET`, `HEAD`, `OPTIONS`) and same-origin unsafe non-`POST` requests return `405 Method Not Allowed` with `Allow: POST`; unsafe non-`POST` requests lacking matching `Origin` / `Sec-Fetch-Site: same-origin` return `403` first.
+- **Install manifest:** [`install-manifest.json`](install-manifest.json) lists the published `v0.1.0.17` Windows x64, macOS Apple silicon, and Ubuntu 26.04 amd64 installers, `SHA256SUMS.txt`, and platform `stationd auth issue-bootstrap-handoff` commands.
+
 ## Project links
 
 - [Technical user guide](docs/USER-MANUAL.md#technical-users)

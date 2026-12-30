@@ -1,6 +1,6 @@
 # CivicCast Lite loopback API
 
-This reference describes the internal HTTP API consumed by the bundled operator console and local station tooling at tag `v0.1.0.17` (`bf36fa8`).
+This reference describes the internal HTTP API consumed by the bundled operator console and local station tooling at tag `v0.1.0.17` (`bf36fa8`), plus the post-`v0.1.0.17` `main` Agent-Ready discovery and scoped MCP endpoints documented below.
 
 The listener is loopback-only, and this is not a public internet API. `/api/v1` is a route namespace, not a published compatibility guarantee: route shapes, role checks, validation, and limits can change with the source revision. Use the behavior and tests at the checked-out revision as the final authority.
 
@@ -57,6 +57,8 @@ The authentication contract is defined in `crates/station-api/src/auth.rs` and t
 Only these routes bypass operator-session lookup:
 
 - `GET /`, `GET /operator.js`, `GET /operator.css`, and `GET /health`
+- `GET /robots.txt`, `GET /llms.txt`, and `GET /api/v1/public/openapi.json` (post-`v0.1.0.17` `main` public discovery)
+- `POST /api/v1/agent/mcp` (post-`v0.1.0.17` `main`; requires `delegated_agents_enabled = true` and a valid scoped `Authorization: Bearer ccl_agent_...` token instead of a session cookie; safe non-`POST` methods and same-origin unsafe non-`POST` requests return `405 Method Not Allowed` with `Allow: POST`, while unsafe non-`POST` requests without matching `Origin` / `Sec-Fetch-Site: same-origin` return `403` first)
 - `GET /api/v1/auth/status`, `POST /api/v1/auth/bootstrap`, `POST /api/v1/auth/login`, and `POST /api/v1/auth/recover`
 - `GET /api/v1/ott/catalog`, `POST /api/v1/ott/sessions`, and `POST /api/v1/ott/beacons`
 
@@ -69,7 +71,7 @@ For unsafe methods (`POST`, `PUT`, `DELETE`, and other methods outside `GET`, `H
 - `Origin` exactly matching the listener, for example `Origin: http://127.0.0.1:4070`
 - `Sec-Fetch-Site: same-origin`
 
-This applies to login, bootstrap, and recovery as well as authenticated writes. The three OTT routes allow those headers to be absent for non-browser clients, but if either header is present it must match the same rules.
+This applies to login, bootstrap, and recovery as well as authenticated writes. The three OTT routes and `POST /api/v1/agent/mcp` allow those headers to be absent for non-browser clients, but if either header is present it must match the same rules.
 
 Once a request has an authenticated session, every unsafe method must also send `X-TownLight-CSRF` with the value of the `townlight_csrf_v1` cookie. Login, bootstrap, and recovery run before the session/CSRF check. Logout and password change are authenticated writes and do require the CSRF header.
 
@@ -81,7 +83,7 @@ Role checks confirmed in the current handlers include:
 
 - **Setup Admin or Meeting Operator:** automation and publishing reads, custom-metadata reads, agenda reads and writes, catalog writes, schedule automation writes, scheduled recordings, and YouTube upload job views. `support_admin` can additionally read scheduling automation and the catalog.
 - **Publish Operator or Setup Admin:** `POST /api/v1/publishing/targets/{target_id}/assets/{asset_sha256}/jobs`.
-- **Setup Admin only:** `PUT /api/v1/reference-station-tier`; automation policy writes; publishing account, target, and credential writes; channel `distribution`, `transport-target`, `fallback-slate`, and `caption-policy` writes; transport proof job creation and receiver receipts; asset caption-track writes; media retention, relink, and replacement writes; and YouTube upload connection start/delete.
+- **Setup Admin only:** `PUT /api/v1/reference-station-tier`; `/api/v1/agent/policy`, `/api/v1/agent/tokens`, `/api/v1/agent/tokens/{id}`, and `/api/v1/agent/audit` (post-`v0.1.0.17` `main`); automation policy writes; publishing account, target, and credential writes; channel `distribution`, `transport-target`, `fallback-slate`, and `caption-policy` writes; transport proof job creation and receiver receipts; asset caption-track writes; media retention, relink, and replacement writes; and YouTube upload connection start/delete.
 - **Any authenticated operator:** authenticated reads and writes without an additional handler check, including station profile updates, channel configuration, media ingest, CG routes, live takeovers, alerts, self-tests, updates, support bundles, and the public-projection reads described above.
 
 Treat bootstrap capabilities, recovery codes, session cookies, CSRF tokens, stream keys, OAuth client secrets, refresh tokens, and authorization URLs as credentials. Do not put them in logs, screenshots, issue reports, or documentation.
@@ -105,6 +107,7 @@ The main dispatcher is in `crates/station-api/src/lib.rs`. The table lists repre
 | Static and health | `GET /`, `/operator.js`, `/operator.css`, `/health` | No session. `/health` returns `200` only when orchestration is ready and `503` otherwise. |
 | Authentication | `GET /api/v1/auth/status`; `POST /api/v1/auth/bootstrap`, `/login`, `/recover`; `GET /api/v1/auth/session`; `POST /api/v1/auth/logout`, `/change-password` | Status/bootstrap/login/recover are pre-session. Session/logout/change-password require a session and CSRF on unsafe methods. |
 | OTT | `GET /api/v1/ott/catalog`; `POST /api/v1/ott/sessions`, `/beacons` | Deliberately public in the dispatcher; unsafe methods still enforce Origin and Fetch Metadata when supplied. |
+| Agent discovery & MCP (`main`) | `GET /robots.txt`, `/llms.txt`, `/api/v1/public/openapi.json`; `GET/PUT /api/v1/agent/policy`; `GET/POST /api/v1/agent/tokens`; `DELETE /api/v1/agent/tokens/{id}`; `GET /api/v1/agent/audit`; `POST /api/v1/agent/mcp` | Public discovery is read-only. Operator routes require `SetupAdmin` session; unsafe writes also require CSRF. MCP defaults off and uses scoped Bearer tokens (`read`, `schedule_read`), sliding-window rate limits (`429` + `Retry-After`), and sanitized summaries. |
 | Station and readiness | `GET/PUT /api/v1/station`; `GET /api/v1/commissioning/report`; `GET /api/v1/station-box-profile`; `GET /api/v1/station-box-profile/readiness`; `GET /api/v1/runtime-safe-to-air`; `GET /api/v1/output-profiles`; `GET /api/v1/headend-profiles`; `GET /api/v1/headend-readiness`; `PUT /api/v1/reference-station-tier` | Authenticated. Reference-tier selection requires Setup Admin; commissioning checks distinguish a Setup Admin session from other authenticated sessions. |
 | Media library and ingest | `POST /api/v1/assets/ingest`; `GET /api/v1/assets/ingest/jobs/{job_id}`; `GET /api/v1/assets/transcode/jobs/{job_id}`; `GET /api/v1/assets/readiness-dashboard`; `GET /api/v1/assets/missing-scheduled?...`; `GET /api/v1/assets/{asset_id}` and its `readiness`, `lifecycle`, and `thumbnail` reads; `PUT .../retention`; `POST .../relink`, `.../replacements`; `GET/PUT /api/v1/watch-folders` | Authenticated. Lifecycle reads require Setup Admin or Meeting Operator; lifecycle writes require Setup Admin. Asset IDs are lowercase 64-character SHA-256 digests. |
 | Asset caption tracks | `GET /api/v1/assets/{asset_id}/caption-tracks`; `GET/PUT /api/v1/assets/{asset_id}/caption-tracks/{track_id}` | Authenticated; writes require Setup Admin. A track write accepts up to 8 MiB. |
@@ -286,6 +289,7 @@ Job views report the original `channel_id` and, when available, `channel_title`.
 
 - `crates/station-api/src/lib.rs` — HTTP parsing, dispatch, auth-gated routes, body limits, response and error envelopes
 - `crates/station-api/src/auth.rs` — session cookies, CSRF, boot binding, login/bootstrap/recovery, password and role checks
+- `crates/station-api/src/agent_access.rs` — public discovery renderers, `AgentAccessStore`, scoped Bearer auth, rate limiting, sanitized MCP projections, and atomic state persistence
 - `crates/station-api/src/youtube_uploads.rs` — YouTube connection and upload routes
 - `web/operator/src/api-client.ts` and `web/operator/src/auth-contract.ts` — bundled console request headers, CSRF handling, and auth-gate behavior
 - `docs/cg-image-assets.md` — managed CG image admission and storage boundary

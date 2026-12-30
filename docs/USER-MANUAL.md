@@ -10,9 +10,9 @@ Download the package for your station machine and `SHA256SUMS.txt` from the [rel
 
 | Platform | Package and installation | Operator console on the station |
 | --- | --- | --- |
-| Windows x64 | `CivicCast-Lite-0.1.0.16-windows-x64-setup.exe`. Check with `Get-AuthenticodeSignature`. Expect a valid Scott Converse Authenticode signature. Run the setup executable with administrator approval. | `http://127.0.0.1:4070/` |
-| macOS on Apple silicon | `CivicCast-Lite-0.1.0.16-arm64.pkg`. Open the package in Installer or run `sudo installer -pkg CivicCast-Lite-0.1.0.16-arm64.pkg -target /` from the download folder. The installer is signed with Apple Developer ID and notarized, with the notarization ticket stapled. | `http://127.0.0.1:8787/` |
-| Ubuntu 26.04 amd64 | `CivicCast-Lite-0.1.0.16-ubuntu26-amd64.deb`. From the download folder, run `sudo apt install ./CivicCast-Lite-0.1.0.16-ubuntu26-amd64.deb`. | `http://127.0.0.1:8787/` |
+| Windows x64 | `CivicCast-Lite-0.1.0.17-windows-x64-setup.exe`. Check with `Get-AuthenticodeSignature`. Expect a valid Scott Converse Authenticode signature. Run the setup executable with administrator approval. | `http://127.0.0.1:4070/` |
+| macOS on Apple silicon | `CivicCast-Lite-0.1.0.17-arm64.pkg`. Open the package in Installer or run `sudo installer -pkg CivicCast-Lite-0.1.0.17-arm64.pkg -target /` from the download folder. The installer is signed with Apple Developer ID and notarized, with the notarization ticket stapled. | `http://127.0.0.1:8787/` |
+| Ubuntu 26.04 amd64 | `CivicCast-Lite-0.1.0.17-ubuntu26-amd64.deb`. From the download folder, run `sudo apt install ./CivicCast-Lite-0.1.0.17-ubuntu26-amd64.deb`. | `http://127.0.0.1:8787/` |
 
 The installed service binds to the station's loopback address. Open the console on the station itself. Some console titles and Windows paths display TownLight Station. macOS and Ubuntu retain the CivicCast Lab identifiers listed below.
 
@@ -68,6 +68,14 @@ Live outputs use an independent RTMP configuration.
 
 [YouTube resumable uploads](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol) · [Google OAuth 2.0 for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app)
 
+### AI agents and public access (post-v0.1.0.17 `main`)
+
+Main-branch builds after `v0.1.0.17` follow the **ForkCommons Agent-Ready Standard** so local AI assistants and automation tools can inspect station status cleanly while you stay in charge of anything private. The station service listens only on the station computer (`127.0.0.1`) by default; outside bots cannot reach it unless you place a reverse proxy in front of it, and the separate static viewer website stays independent.
+
+- **Public discovery defaults ON** for station health, the catalog, and plain-text discovery guides (`/robots.txt` and `/llms.txt`).
+- **AI model training crawlers default OFF** (`ai-train=no` in `robots.txt` — a polite request telling crawlers not to train on your site) unless a Setup Admin turns them on.
+- **Delegated AI assistant tools (Model Context Protocol, or MCP) default OFF.** An assistant cannot call those tools unless a Setup Admin explicitly enables delegated access and creates a limited, expirable, revocable access token. You can turn access off or revoke a token at any time. Operator console web UI controls for these toggles follow in a later release.
+
 ## Technical users
 
 ### Services, state, and health
@@ -101,6 +109,18 @@ These steps apply to main-branch builds with finished-meeting uploads.
 
 [Google OAuth 2.0 for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app) · [YouTube Data API v3](https://developers.google.com/youtube/v3) · [OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
+### Agent-Ready discovery, scoped tokens, and MCP (post-v0.1.0.17 `main`)
+
+Main-branch builds expose discovery endpoints and a `SetupAdmin`-gated MCP backend on the loopback-only `stationd` listener (`127.0.0.1` by default; state persisted atomically in `<station.db>.agent-access.json`; operator UI toggles follow in a later release):
+
+- **Read-only discovery routes (no session on the loopback listener):** `GET /robots.txt` (reflects live policy via `Content-Signal`), `GET /llms.txt`, `GET /api/v1/public/openapi.json`, `GET /health`, and `GET /api/v1/ott/catalog`.
+- **Operator management (`SetupAdmin` session; unsafe writes `PUT`/`POST`/`DELETE` also require CSRF + exact `Origin` / `Sec-Fetch-Site: same-origin`):**
+  - `GET/PUT /api/v1/agent/policy` (`public_agents_enabled`, `ai_training_allowed`, `delegated_agents_enabled`, `rate_limit_per_minute` 1–600)
+  - `GET/POST /api/v1/agent/tokens` and `DELETE /api/v1/agent/tokens/{id}`
+  - `GET /api/v1/agent/audit` (bounded 250-entry log of authenticated MCP calls; rejected/revoked/rate-limited attempts never write to disk)
+- **Delegated MCP (`POST /api/v1/agent/mcp`):** Off by default (`403 delegated_agents_disabled`). Accepts only `Authorization: Bearer ccl_agent_...` tokens with `read` (`station_health`, `station_profile`, `public_catalog`, `list_channels`, sanitized `station_box_profile`) or `schedule_read` (`list_self_test_schedules`) scopes. Safe non-`POST` methods (`GET`, `HEAD`, `OPTIONS`) and same-origin unsafe non-`POST` requests return `405 Method Not Allowed` with `Allow: POST`; unsafe non-`POST` requests lacking matching `Origin` / `Sec-Fetch-Site: same-origin` return `403` first. Rate-limited requests return `429` with computed `Retry-After`.
+- **Machine-readable install manifest:** [`install-manifest.json`](../install-manifest.json) lists all three `v0.1.0.17` release packages, `SHA256SUMS.txt`, and exact `stationd auth issue-bootstrap-handoff` commands.
+
 ### Back up and recover
 
 Before an upgrade, stop the station service during a maintenance window. Back up `station.db`, the entire `channel-journals` directory, managed media, `media-indexed-resume`, service configuration, and protected credentials as a consistent set. Include every journal generation, manifest, and active file. Preserve paths, ownership, and permissions. Keep operator recovery codes in separate protected storage.
@@ -133,7 +153,9 @@ The station manages the library, schedule, operators, and configuration. One wor
 ```mermaid
 flowchart LR
   Operator["Local operator console"] --> Station["stationd"]
-  Station --> Schedule[("Schedule and configuration")]
+  PublicAgent["Public agent or browser"] -->|"GET /health, /robots.txt, /llms.txt, /api/v1/ott/catalog"| Station
+  DelegatedAgent["Scoped Bearer agent"] -->|"POST /api/v1/agent/mcp (off by default)"| Station
+  Station --> Schedule[("Schedule, config, and agent-access.json")]
   Station <-->|"Commands and events"| Worker["One worker per enabled channel"]
   Worker --> Cable["Cable receiver"]
   Worker --> RTMP["Optional nonblocking RTMP or RTMPS publisher with bounded handoff"]
