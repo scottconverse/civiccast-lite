@@ -1,0 +1,19 @@
+# CivicCast Lite
+
+> Open source broadcast playout for local government, community media and independent producers. A Fork Commons project.
+
+CivicCast Lite schedules recorded shows and takes meetings live from one local operator console. A channel can feed a cable headend, one RTMP or RTMPS destination, and your own viewer website.
+
+## Get it
+
+- Price: free
+- License: Apache-2.0
+- Current release: v0.1.0.17 (prerelease, which means it is not a final release)
+- Windows x64, macOS Apple silicon, and Ubuntu 26.04 amd64
+- [Download v0.1.0.17](https://github.com/scottconverse/civiccast-lite/releases/tag/v0.1.0.17)
+
+## Pages
+
+- [Overview](https://scottconverse.github.io/civiccast-lite/)
+- [User manual](https://github.com/scottconverse/civiccast-lite/blob/main/docs/USER-MANUAL.md)
+- [Source code](https://github.com/scottconverse/civiccast-lite)
