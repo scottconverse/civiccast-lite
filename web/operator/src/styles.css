@@ -440,7 +440,7 @@ form { display:grid; gap:16px; margin-top:20px; }label { display:grid; gap:7px; 
 .agent-field input { width:100%; min-height:44px; }
 .agent-scopes { display:grid; gap:6px; margin:0; padding:10px 12px; border:1px solid var(--line); border-radius:8px; }
 .agent-scopes legend { padding:0 4px; color:var(--ink); font-size:12px; font-weight:700; }
-.agent-scopes label { min-height:36px; font-size:12px; }
+.agent-scopes label { min-height:44px; font-size:12px; }
 .agent-token-reveal { display:grid; gap:10px; border-color:#d8b46a; background:#fffaf0; }
 .agent-token-reveal-row { display:grid; gap:6px; }
 .agent-token-reveal-row label { color:var(--ink); font-size:12px; font-weight:700; }

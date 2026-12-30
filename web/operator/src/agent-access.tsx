@@ -91,9 +91,13 @@ export function AgentAccessPanel() {
       return true;
     } catch (problem) {
       if (!requestGate.current.accepts(req, "agent-access")) return false;
-      setLoaded(false);
+      if (!preserveBanner) {
+        setLoaded(false);
+        setLoadError(problem instanceof Error ? problem.message : "Agent access settings could not be read.");
+      } else {
+        setError(problem instanceof Error ? problem.message : "Agent access settings could not be refreshed.");
+      }
       setLoading(false);
-      setLoadError(problem instanceof Error ? problem.message : "Agent access settings could not be read.");
       return false;
     }
   }, []);
@@ -326,7 +330,7 @@ export function AgentAccessPanel() {
                   />
                   <span>
                     <strong>Allow public agents</strong>
-                    <small>Permits unauthenticated reads of public discovery files and catalog endpoints.</small>
+                    <small>Sets search=yes, ai-input=yes in /robots.txt when on (does not block /llms.txt or OpenAPI discovery).</small>
                   </span>
                 </label>
 

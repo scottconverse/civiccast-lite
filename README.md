@@ -46,7 +46,7 @@ Earlier playout and capacity checks:
 
 The 3-, 6-, and 9-channel figures describe test tiers. Capacity depends on the machine, media, encoder, and outputs.
 
-## Agent-Ready access (Level 3 backend, unreleased on `main`)
+## Agent-Ready access (Level 3, unreleased on `main`)
 
 Post-`v0.1.0.17` source builds implement **Level 3** of the [ForkCommons Agent-Ready Standard](https://github.com/forkcommons/.github/blob/main/docs/AGENT-READY-STANDARD.md) on the loopback-only `stationd` listener (`127.0.0.1` by default — external agents reach it only if you front it with a reverse proxy; the separate static HLS viewer site is independent), including the clickable **Agent Access** operator console screen (`?view=agent`):
 

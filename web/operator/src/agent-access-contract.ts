@@ -75,12 +75,14 @@ export function validateTokenName(raw: string): string | null {
   return trimmed;
 }
 
+export const MAX_AGENT_TTL_SECONDS = 315_360_000;
+
 export function validateTtlSeconds(raw: string): { ok: true; value: number | null } | { ok: false } {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
   if (!/^\d+$/.test(trimmed)) return { ok: false };
   const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) return { ok: false };
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_AGENT_TTL_SECONDS) return { ok: false };
   return { ok: true, value: parsed };
 }
 
