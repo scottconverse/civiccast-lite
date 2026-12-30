@@ -15478,10 +15478,17 @@ fn dispatch_parsed_http(
                     "SetupAdmin role is required to view agent audit entries.",
                 );
             }
+            let (ping_count, last_ping_unix_ms) = api.agent_access.ping_stats();
             json_response(
                 200,
-                serde_json::to_vec(&serde_json::json!({ "entries": api.agent_access.list_audit() }))
-                    .expect("serializing agent audit log cannot fail"),
+                serde_json::to_vec(&serde_json::json!({
+                    "entries": api.agent_access.list_audit(),
+                    "rejected_summary": api.agent_access.rejected_summary(),
+                    "ping_count": ping_count,
+                    "last_ping_unix_ms": last_ping_unix_ms,
+                    "audit_persist_failures": api.agent_access.audit_persist_failures(),
+                }))
+                .expect("serializing agent audit log cannot fail"),
             )
         }
         _ => api.handle_authenticated(request.method, request.path, body, &authority.account),

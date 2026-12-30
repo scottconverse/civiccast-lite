@@ -333,7 +333,8 @@ fn public_discovery_scoped_mcp_kill_switch_revocation_and_rate_limit() {
     let (rev_code, rev_body) = call_with(&bearer, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}));
     assert_eq!(rev_code, 401, "{rev_body}");
 
-    // 8. Operator audit log captured calls, and rejected rate-limit/revoked attempts did not append entries.
+    // 8. Operator audit log captured calls, and rejected rate-limit/revoked attempts did not append entries
+    // while incrementing rejected_summary counters in memory.
     let (a_code, _, a_body) = send_http(
         address,
         format!("GET /api/v1/agent/audit HTTP/1.1\r\nHost: {address}\r\nCookie: {session}; {csrf}\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -343,6 +344,178 @@ fn public_discovery_scoped_mcp_kill_switch_revocation_and_rate_limit() {
     let entries = audit_v["entries"].as_array().unwrap();
     assert!(!entries.is_empty());
     assert_eq!(entries.len(), audit_before_rev_len);
+    assert!(audit_v["rejected_summary"]["total"].as_u64().unwrap() >= 2);
+    assert!(audit_v["rejected_summary"]["revoked_401"].as_u64().unwrap() >= 1);
+    assert!(audit_v["rejected_summary"]["rate_limited_429"].as_u64().unwrap() >= 1);
+
+    stop.store(true, Ordering::Release);
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(format!("{}.agent-access.json", db.display()));
+}
+
+#[test]
+fn corrupt_and_missing_field_sidecar_fails_safe_and_boots() {
+    for payload in ["{not valid json", r#"{"policy":{"public_agents_enabled":false}}"#] {
+        let db = temp_db("corrupt-sidecar");
+        let sidecar = db.with_file_name(format!(
+            "{}.agent-access.json",
+            db.file_name().unwrap().to_str().unwrap()
+        ));
+        std::fs::write(&sidecar, payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server_db = db.clone();
+        thread::spawn(move || {
+            let _ = serve_until(listener, server_db, server_stop);
+        });
+
+        let (h_code, _, _) = send_http(
+            address,
+            format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        );
+        assert!(h_code == 200 || h_code == 503, "server failed to respond: {h_code}");
+
+        let body = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let mut req = format!(
+            "POST /api/v1/agent/mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&body);
+        let (m_code, _, m_body) = send_http(address, &req);
+        assert_eq!(m_code, 403, "expected delegated MCP disabled after bad sidecar: {m_body}");
+
+        stop.store(true, Ordering::Release);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&sidecar);
+    }
+}
+
+#[test]
+fn ping_flood_never_evicts_audit_entries_and_invalid_auth_throttles() {
+    let (db, address, stop, session, csrf) = start_server_and_bootstrap("ping-audit");
+    let csrf_val = csrf.split_once('=').unwrap().1.to_string();
+
+    let enable_body = serde_json::to_vec(&json!({
+        "delegated_agents_enabled": true,
+        "public_agents_enabled": false,
+        "rate_limit_per_minute": 600
+    }))
+    .unwrap();
+    let mut enable_req = format!(
+        "PUT /api/v1/agent/policy HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nSec-Fetch-Site: same-origin\r\nX-TownLight-CSRF: {csrf_val}\r\nCookie: {session}; {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        enable_body.len()
+    )
+    .into_bytes();
+    enable_req.extend_from_slice(&enable_body);
+    let (ec, _, _) = send_http(address, &enable_req);
+    assert_eq!(ec, 200);
+
+    // public_agents_enabled=false flips /robots.txt to Disallow: / and search=no, ai-input=no.
+    let (rc, _, rb) = send_http(
+        address,
+        format!("GET /robots.txt HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(rc, 200);
+    assert!(rb.contains("search=no, ai-input=no, ai-train=no"), "{rb}");
+    assert!(rb.contains("Disallow: /"), "{rb}");
+
+    // Mint token with read scope.
+    let tok_body = serde_json::to_vec(&json!({
+        "name": "ping-flood",
+        "scopes": ["read"],
+        "ttl_seconds": 3600
+    }))
+    .unwrap();
+    let mut tok_req = format!(
+        "POST /api/v1/agent/tokens HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nSec-Fetch-Site: same-origin\r\nX-TownLight-CSRF: {csrf_val}\r\nCookie: {session}; {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        tok_body.len()
+    )
+    .into_bytes();
+    tok_req.extend_from_slice(&tok_body);
+    let (tc, _, tb) = send_http(address, &tok_req);
+    assert_eq!(tc, 201, "{tb}");
+    let bearer = serde_json::from_str::<Value>(&tb).unwrap()["bearer_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let call_with = |tok: &str, payload: Value| -> (u16, String, String) {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let mut req = format!(
+            "POST /api/v1/agent/mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&bytes);
+        send_http(address, &req)
+    };
+
+    // Call real read tools (list_channels, station_profile, public_catalog) and unknown method.
+    for tool in ["list_channels", "station_profile", "public_catalog"] {
+        let (code, _, body) = call_with(
+            &bearer,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}}),
+        );
+        assert_eq!(code, 200, "{tool}: {body}");
+    }
+    let (m_code, _, m_body) = call_with(&bearer, json!({"jsonrpc": "2.0", "id": 2, "method": "nope"}));
+    assert_eq!(m_code, 200);
+    assert_eq!(serde_json::from_str::<Value>(&m_body).unwrap()["error"]["code"], -32601);
+
+    // Send 260 pings — must NOT evict list_channels/station_profile/public_catalog from audit entries.
+    for i in 0..260 {
+        let (pc, _, pb) = call_with(&bearer, json!({"jsonrpc": "2.0", "id": i, "method": "ping"}));
+        assert_eq!(pc, 200, "ping {i}: {pb}");
+    }
+
+    let (_, _, ab) = send_http(
+        address,
+        format!("GET /api/v1/agent/audit HTTP/1.1\r\nHost: {address}\r\nCookie: {session}; {csrf}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    let av: Value = serde_json::from_str(&ab).unwrap();
+    let targets: Vec<&str> = av["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["target"].as_str())
+        .collect();
+    assert!(targets.contains(&"mcp:tool:list_channels"), "{targets:?}");
+    assert!(targets.contains(&"mcp:tool:station_profile"), "{targets:?}");
+    assert!(targets.contains(&"mcp:tool:public_catalog"), "{targets:?}");
+    assert_eq!(av["ping_count"].as_u64(), Some(260));
+
+    // Invalid Bearer token flood triggers 429 + Retry-After header after 30 failures.
+    let mut got_429 = false;
+    let mut has_retry_after = false;
+    for _ in 0..35 {
+        let (fc, fhead, _) = call_with(
+            "ccl_agent_deadbeef.invalid",
+            json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}),
+        );
+        if fc == 429 {
+            got_429 = true;
+            has_retry_after = fhead.to_ascii_lowercase().contains("retry-after:");
+            break;
+        }
+    }
+    assert!(got_429, "expected invalid Bearer throttle to return 429");
+    assert!(has_retry_after, "expected Retry-After header on 429");
+
+    // Missing CSRF header on PUT /api/v1/agent/policy must return 403.
+    let mut no_csrf = format!(
+        "PUT /api/v1/agent/policy HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nSec-Fetch-Site: same-origin\r\nCookie: {session}; {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        enable_body.len()
+    )
+    .into_bytes();
+    no_csrf.extend_from_slice(&enable_body);
+    let (nc_code, _, _) = send_http(address, &no_csrf);
+    assert_eq!(nc_code, 403);
 
     stop.store(true, Ordering::Release);
     let _ = std::fs::remove_file(&db);

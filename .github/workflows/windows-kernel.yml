@@ -1,7 +1,7 @@
 name: Windows Rust kernel
 on:
   pull_request:
-    paths: ["crates/**", "bins/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "scripts/invoke-cargo.ps1", ".github/workflows/windows-kernel.yml"]
+    paths: ["crates/**", "bins/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "scripts/invoke-cargo.ps1", "install-manifest.json", ".github/workflows/windows-kernel.yml"]
   workflow_dispatch:
     inputs:
       cargo_test_args:
@@ -31,7 +31,7 @@ jobs:
           rustup default 1.97.1-x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "rustup default failed ($LASTEXITCODE)" }
       - name: Cache Cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/bin/
@@ -44,7 +44,7 @@ jobs:
             ${{ runner.os }}-cargo-1.97.1-
       - name: Cache pinned GStreamer toolchain
         id: gst-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/gstreamer
           key: windows-gstreamer-msvc-full-1.28.6
@@ -108,9 +108,19 @@ jobs:
             ./scripts/invoke-cargo.ps1 test --workspace --locked --no-fail-fast
             exit $LASTEXITCODE
           }
+      - name: Verify Agent-Ready install-manifest.json against pinned forkcommons/.github
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'fc-agent-check'
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          git clone --no-checkout https://github.com/forkcommons/.github.git $dir
+          git -C $dir fetch --depth 1 origin 871215375682d2168e0e3a398317b8962a9b325f
+          git -C $dir checkout 871215375682d2168e0e3a398317b8962a9b325f
+          python "$dir/tools/forkcommons-agent-check/agent_check.py" verify-manifest install-manifest.json
+          if ($LASTEXITCODE -ne 0) { throw "Agent-Ready manifest verification failed ($LASTEXITCODE)" }
       - name: Preserve native dependency setup log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-kernel-native-setup
           path: ${{ runner.temp }}/gstreamer-install.log
