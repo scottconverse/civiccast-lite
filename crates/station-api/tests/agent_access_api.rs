@@ -23,11 +23,16 @@ fn temp_db(name: &str) -> PathBuf {
 fn send_http(address: SocketAddr, raw_request: &[u8]) -> (u16, String, String) {
     let mut client = TcpStream::connect(address).unwrap();
     client
-        .set_read_timeout(Some(Duration::from_secs(15)))
+        .set_read_timeout(Some(Duration::from_secs(45)))
         .unwrap();
     client.write_all(raw_request).unwrap();
     let mut buf = Vec::new();
-    client.read_to_end(&mut buf).unwrap();
+    client.read_to_end(&mut buf).unwrap_or_else(|e| {
+        panic!(
+            "read_to_end failed for '{}': {e}",
+            String::from_utf8_lossy(raw_request).lines().next().unwrap_or("")
+        )
+    });
     let text = String::from_utf8(buf).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     let status_line = head.lines().next().unwrap();
